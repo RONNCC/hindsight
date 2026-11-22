@@ -1160,6 +1160,8 @@ ENV_WORKER_ID = "HINDSIGHT_API_WORKER_ID"
 ENV_WORKER_POLL_INTERVAL_MS = "HINDSIGHT_API_WORKER_POLL_INTERVAL_MS"
 ENV_WORKER_MAX_RETRIES = "HINDSIGHT_API_WORKER_MAX_RETRIES"
 ENV_WORKER_TASK_RETRY_BACKOFF_SECONDS = "HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS"
+ENV_WORKER_LLM_UNAVAILABLE_MAX_DEFERS = "HINDSIGHT_API_WORKER_LLM_UNAVAILABLE_MAX_DEFERS"
+ENV_WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS = "HINDSIGHT_API_WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS"
 ENV_WORKER_HTTP_PORT = "HINDSIGHT_API_WORKER_HTTP_PORT"
 ENV_WORKER_MAX_SLOTS = "HINDSIGHT_API_WORKER_MAX_SLOTS"
 ENV_WORKER_SHUTDOWN_DRAIN_SECONDS = "HINDSIGHT_API_WORKER_SHUTDOWN_DRAIN_SECONDS"
@@ -2379,6 +2381,10 @@ DEFAULT_WORKER_ID = None  # Will use hostname if not specified
 DEFAULT_WORKER_POLL_INTERVAL_MS = 500  # Poll database every 500ms
 DEFAULT_WORKER_MAX_RETRIES = 3  # Max retries before marking task failed
 DEFAULT_WORKER_TASK_RETRY_BACKOFF_SECONDS = 60  # Seconds between retries on transient task failure
+# A retain whose LLM chain is down (429/5xx/timeout on every member) is deferred, not retried: it spends no
+# worker retry. Backoff doubles from WORKER_TASK_RETRY_BACKOFF_SECONDS up to the ceiling below.
+DEFAULT_WORKER_LLM_UNAVAILABLE_MAX_DEFERS = 200  # ~2 days at the 15-minute ceiling; 0 = never give up
+DEFAULT_WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS = 900
 DEFAULT_WORKER_HTTP_PORT = 8889  # HTTP port for worker metrics/health
 DEFAULT_WORKER_MAX_SLOTS = 10  # Total concurrent tasks per worker
 # How long shutdown waits for in-flight tasks before cancelling them and handing their
@@ -4290,6 +4296,8 @@ class HindsightConfig:
     worker_poll_interval_ms: int
     worker_max_retries: int
     worker_task_retry_backoff_seconds: int
+    worker_llm_unavailable_max_defers: int
+    worker_llm_unavailable_max_backoff_seconds: int
     worker_http_port: int
     worker_max_slots: int
     worker_shutdown_drain_seconds: float
@@ -6300,6 +6308,15 @@ class HindsightConfig:
                 os.getenv(
                     ENV_WORKER_TASK_RETRY_BACKOFF_SECONDS,
                     str(DEFAULT_WORKER_TASK_RETRY_BACKOFF_SECONDS),
+                )
+            ),
+            worker_llm_unavailable_max_defers=int(
+                os.getenv(ENV_WORKER_LLM_UNAVAILABLE_MAX_DEFERS, str(DEFAULT_WORKER_LLM_UNAVAILABLE_MAX_DEFERS))
+            ),
+            worker_llm_unavailable_max_backoff_seconds=int(
+                os.getenv(
+                    ENV_WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS,
+                    str(DEFAULT_WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS),
                 )
             ),
             worker_http_port=int(os.getenv(ENV_WORKER_HTTP_PORT, str(DEFAULT_WORKER_HTTP_PORT))),

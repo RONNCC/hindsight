@@ -29,6 +29,7 @@ from ..config import (
     ENV_RETAIN_WALL_TIMEOUT,
     get_config,
 )
+from ..engine.llm_interface import ProviderTransientError
 from ..engine.permit_wait import excluding_permit_wait
 from ..engine.schema import fq_table_explicit as fq_table
 from ..metrics import OperationOutcome, get_metrics_collector
@@ -71,11 +72,19 @@ _APPEND_CONFLICT_DEFER_COUNT_KEY = "append_conflict_defers"
 _STORE_BACKPRESSURE_DEFER_COUNT_KEY = "store_backpressure_defers"
 _STORE_BACKPRESSURE_MAX_DEFERS = 180
 
+# How a retain whose LLM chain is down backs off: doubling from WORKER_TASK_RETRY_BACKOFF_SECONDS up to
+# WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS, capped in count by WORKER_LLM_UNAVAILABLE_MAX_DEFERS.
+_LLM_UNAVAILABLE_DEFER_COUNT_KEY = "llm_unavailable_defers"
 
-def _append_conflict_defer_seconds(defer_count: int) -> float:
+
+def _append_conflict_defer_seconds(
+    defer_count: int,
+    base: float = _APPEND_CONFLICT_DEFER_BASE_SECONDS,
+    ceiling: float = _APPEND_CONFLICT_DEFER_MAX_SECONDS,
+) -> float:
     """Jittered exponential backoff for the ``defer_count``-th deferral (1-based)."""
-    delay = _APPEND_CONFLICT_DEFER_BASE_SECONDS * (2 ** max(0, defer_count - 1))
-    return min(delay, _APPEND_CONFLICT_DEFER_MAX_SECONDS) * random.uniform(0.5, 1.5)
+    delay = base * (2 ** max(0, defer_count - 1))
+    return min(delay, ceiling) * random.uniform(0.5, 1.5)
 
 
 # Map DB operation_type -> metric `operation` label, collapsing the retain
@@ -1388,7 +1397,8 @@ class WorkerPoller:
             # failure path so the operation keeps its retries for things that are actually wrong.
             # A shed is counted, and capped: a store that never recovers (a cutover that never ends)
             # would otherwise defer the task forever and nobody would hear of it (#6529).
-            stuck_store = ""
+            stuck = ""
+            stuck_stage = "store_backpressure.backoff"
             if is_store_backpressure(e):
                 defers = await self._defer_count(task, _STORE_BACKPRESSURE_DEFER_COUNT_KEY) + 1
                 if defers <= _STORE_BACKPRESSURE_MAX_DEFERS:
@@ -1406,10 +1416,45 @@ class WorkerPoller:
                         task, "deferred", lambda: self._defer_all(task, retry_at, reason, metadata)
                     )
                     return
-                stuck_store = (
+                stuck = (
                     f"the store kept shedding this write: deferred {_STORE_BACKPRESSURE_MAX_DEFERS} times "
                     "for backpressure and never accepted it. Last error: "
                 )
+            # Every LLM call failed with a transient error (429, 5xx, timeout, connection): the payload
+            # is fine and the task succeeds once the provider recovers. Deferred, not retried, so an
+            # outage longer than the retry schedule does not end in a terminal failure (#6777). Counted
+            # and capped like a shed store: a provider that never recovers must surface as a failure.
+            if isinstance(e, ProviderTransientError):
+                config = get_config()
+                max_defers = config.worker_llm_unavailable_max_defers
+                defers = await self._defer_count(task, _LLM_UNAVAILABLE_DEFER_COUNT_KEY) + 1
+                if not max_defers or defers <= max_defers:
+                    retry_at = datetime.now(timezone.utc) + timedelta(
+                        seconds=_append_conflict_defer_seconds(
+                            defers,
+                            config.worker_task_retry_backoff_seconds,
+                            config.worker_llm_unavailable_max_backoff_seconds,
+                        )
+                    )
+                    logger.warning(
+                        "Task %s deferred until %s: LLM unavailable (deferral #%d, bank=%s): %s",
+                        task.operation_id,
+                        retry_at,
+                        defers,
+                        bank_id,
+                        str(e)[:200],
+                    )
+                    reason = f"LLM unavailable (deferral #{defers}): {str(e)[:400]}"
+                    metadata = {_LLM_UNAVAILABLE_DEFER_COUNT_KEY: defers, "llm_unavailable_last_error": str(e)[:400]}
+                    await self._write_terminal(
+                        task, "deferred", lambda: self._defer_all(task, retry_at, reason, metadata)
+                    )
+                    return
+                stuck = (
+                    f"the LLM stayed unavailable: deferred {max_defers} times for transient errors and "
+                    "never recovered. Last error: "
+                )
+                stuck_stage = "llm_unavailable.backoff"
             # An append that lost its race is the same shape of answer: "the document moved, read
             # it again". Nothing was written — the precondition rejects the write whole — so the
             # redo is always safe, and failing it here is what drops the turn the append carried
@@ -1443,16 +1488,16 @@ class WorkerPoller:
                 return
             # exc_info rather than print_exc(): the stderr copy carries no task id
             # and is the first thing lost to log rotation (issue #3218).
-            error_message = stuck_store + format_task_error(e)
+            error_message = stuck + format_task_error(e)
             logger.error(f"Task {task.operation_id} failed: {error_message}", exc_info=True)
             await self._write_terminal(task, "failed", lambda: self._mark_all_failed(task, error_message))
             terminal_success = False
-            if stuck_store:
+            if stuck:
                 # The engine re-raised the shed untouched, so none of its failure handling ran: no
                 # consolidation webhook, no failed-refresh record. This hook is the one that fires
                 # them for a failure the engine never saw. `.backoff` marks it a temporary failure,
                 # so a refresh is recorded as failed without pausing its automatic triggers.
-                await self._notify_wall_timeout(task, error_message, "store_backpressure.backoff")
+                await self._notify_wall_timeout(task, error_message, stuck_stage)
         else:
             # Outside the except clauses on purpose: the work already ran, so a
             # failing 'completed' write must never be turned into 'failed'.

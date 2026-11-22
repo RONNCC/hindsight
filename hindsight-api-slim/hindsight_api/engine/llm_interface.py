@@ -428,3 +428,12 @@ class ProviderRateLimitResetError(Exception):
     def __init__(self, retry_at: datetime, message: str = "") -> None:
         self.retry_at = retry_at
         super().__init__(message)
+
+
+class ProviderTransientError(RuntimeError):
+    """Raised when every failed LLM call was a transient outage (429, 5xx, timeout, connection).
+
+    The whole chain was unavailable, not the request: the payload is fine and the same call
+    succeeds once the provider recovers (issue #6777). It reaches the worker so the operation is
+    deferred without spending a retry, instead of failing after a few minutes of outage.
+    """

@@ -134,7 +134,12 @@ from .document_history import (
     list_document_events,
     track_observation_changes,
 )
-from .llm_interface import ProviderAuthError, ProviderContentPolicyError, ProviderRateLimitResetError
+from .llm_interface import (
+    ProviderAuthError,
+    ProviderContentPolicyError,
+    ProviderRateLimitResetError,
+    ProviderTransientError,
+)
 from .llm_trace import (
     LLMRequestEntry,
     LLMRequestListResponse,
@@ -5476,6 +5481,10 @@ class MemoryEngine(MemoryEngineInterface):
                     # below it would spend a retry, and a long backlog would fail the task (#6528).
                     # Checked after the embedding-model mismatch: the re-embed guard's refusal also
                     # says "writes are shed", but it has its own delay and must never hit the cap.
+                    raise
+                if isinstance(e, ProviderTransientError):
+                    # The whole LLM chain is down: "not now", not a failure. Passed up as is so the poller
+                    # defers it with its own backoff and cap instead of spending a retry (#6777).
                     raise
                 # exc_info, not a bare print_exc(): the traceback is the only pointer
                 # to the offending call site, and under production log volume the

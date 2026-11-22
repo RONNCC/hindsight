@@ -21,6 +21,7 @@ from ..llm_interface import (
     ProviderAuthError,
     ProviderContentPolicyError,
     ProviderRateLimitResetError,
+    ProviderTransientError,
 )
 from ..llm_wrapper import (
     AnyLLMProvider,
@@ -31,7 +32,7 @@ from ..llm_wrapper import (
     sanitize_value,
 )
 from ..operation_metadata import RetainExtractionErrors
-from ..remote_retry import status_code_of
+from ..remote_retry import is_transient_remote_error, status_code_of
 from ..response_models import BATCH_TERMINAL_FAILURE_STATUSES, BatchRequest, BatchResult, LLMCallResult, TokenUsage
 from ..stored_dates import bank_timezone, is_placeholder_date
 from ..structured_output import provider_json_schema, strict_json_schema
@@ -3086,6 +3087,21 @@ async def extract_facts_from_text(
                 f"{len(failed_chunks)} failed chunks ({len(chunks)} total) got HTTP 401/403; retrying with "
                 f"the same credentials cannot succeed. First failures: {failed_summary}"
             ) from auth_errors[0]
+
+        # Every failed chunk hit a transient outage (429, 5xx, timeout, connection) after the
+        # provider's and the failover chain's own retries: the payload is fine and the call
+        # succeeds once the provider recovers. A typed error lets the worker defer the task
+        # instead of spending its retries on an outage and failing it (issue #6777). One chunk
+        # with any other error keeps the generic failure below.
+        # A quota error with a known reset time counts as transient too: when all chunks hit one, the
+        # branch above already parks the task until the reset, so only a mix with other outages gets here.
+        if all(
+            isinstance(err, ProviderRateLimitResetError) or is_transient_remote_error(err) for _, err in failed_chunks
+        ):
+            raise ProviderTransientError(
+                f"Fact extraction hit a transient LLM outage: {len(failed_chunks)}/{len(chunks)} chunks "
+                f"failed. First failures: {failed_summary}"
+            ) from failed_chunks[0][1]
 
         # Fail the entire retain — partial extraction is not acceptable.
         # All successfully extracted facts are discarded because the transaction

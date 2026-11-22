@@ -1141,6 +1141,89 @@ class TestWorkerPoller:
         assert notified == ["store_backpressure.backoff"]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("max_defers", ["2", "0"])
+    async def test_an_llm_outage_defers_without_spending_retries_and_fails_only_at_the_cap(
+        self, pool, backend, clean_operations, monkeypatch, max_defers
+    ):
+        """A retain whose whole LLM chain is down stays pending, however many retries it already used
+        (#6777), until the configured number of deferrals runs out. 0 means it never gives up.
+        """
+        from hindsight_api.config import clear_config_cache
+        from hindsight_api.engine.llm_interface import ProviderTransientError
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker.poller import ClaimedTask
+
+        monkeypatch.setenv("HINDSIGHT_API_WORKER_LLM_UNAVAILABLE_MAX_DEFERS", max_defers)
+        monkeypatch.setenv("HINDSIGHT_API_WORKER_LLM_UNAVAILABLE_MAX_BACKOFF_SECONDS", "10")
+        clear_config_cache()
+        try:
+            bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
+            op_id = uuid.uuid4()
+            payload = json.dumps({"type": "batch_retain", "operation_id": str(op_id), "bank_id": bank_id})
+            await _ensure_bank(pool, bank_id)
+
+            async def llm_down_executor(task_dict):
+                raise ProviderTransientError("Fact extraction hit a transient LLM outage: 1/1 chunks failed. 429")
+
+            notified: list[str] = []
+
+            async def on_failure_the_engine_never_saw(task_dict, schema, message, stage):
+                notified.append(stage)
+
+            poller = WorkerPoller(
+                backend=backend,
+                worker_id="test-worker-1",
+                executor=llm_down_executor,
+                on_wall_timeout=on_failure_the_engine_never_saw,
+            )
+
+            async def run_once():
+                # retry_count 3 is the worker's whole retry budget: a counted retry would fail it here.
+                await pool.execute(
+                    """
+                    INSERT INTO async_operations
+                        (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
+                    VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 3)
+                    ON CONFLICT (operation_id) DO UPDATE
+                        SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now()
+                    """,
+                    op_id,
+                    bank_id,
+                    payload,
+                )
+                task_dict = {**json.loads(payload), "_retry_count": 3}
+                await poller.execute_task(ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None))
+                assert await poller.wait_for_active_tasks(timeout=5.0), "Task did not complete within timeout"
+                return await pool.fetchrow(
+                    "SELECT status, retry_count, error_message, next_retry_at, result_metadata "
+                    "FROM async_operations WHERE operation_id = $1",
+                    op_id,
+                )
+
+            for expected_count in range(1, (int(max_defers) or 3) + 1):
+                row = await run_once()
+                assert row["status"] == "pending", "an LLM outage must be deferred, not failed"
+                assert row["retry_count"] == 3, "an LLM outage must not spend a retry"
+                assert row["error_message"] is None
+                # Backoff is capped by the configured ceiling (10s, jittered up to x1.5), not doubled forever.
+                assert row["next_retry_at"] < datetime.now(UTC) + timedelta(seconds=16)
+                metadata = row["result_metadata"]
+                if isinstance(metadata, str):
+                    metadata = json.loads(metadata)
+                assert metadata["llm_unavailable_defers"] == expected_count
+                assert "transient LLM outage" in metadata["llm_unavailable_last_error"]
+
+            if max_defers == "2":
+                row = await run_once()
+                assert row["status"] == "failed", "an LLM that never recovers must fail the task at the cap"
+                assert "stayed unavailable" in row["error_message"]
+                assert notified == ["llm_unavailable.backoff"]
+            else:
+                assert notified == []
+        finally:
+            clear_config_cache()
+
+    @pytest.mark.asyncio
     async def test_deferred_task_not_picked_up_until_exec_date(self, pool, backend, clean_operations):
         """A deferred task is invisible to claim_batch until next_retry_at <= NOW()."""
         from datetime import datetime, timedelta, timezone
