@@ -2618,6 +2618,32 @@ class TestDoneMarkdownPage:
         with pytest.raises(DocumentSectionsInvalidError, match="not valid JSON"):
             await self._run(mock_llm, mock_functions)
 
+    @pytest.mark.asyncio
+    async def test_a_document_that_does_not_parse_moves_to_the_next_chain_member(self, mock_llm, mock_functions):
+        """On a fallback chain the botched closing ``done`` goes to the next member, not back to the same one."""
+        from hindsight_api.config import LLMStrategyConfig
+        from hindsight_api.engine.multi_llm import MultiLLMProvider
+
+        def member(script):
+            llm = MagicMock()
+            llm.provider, llm.model, llm._provider_impl = "openai", "gpt-test", object()
+            llm.call_with_tools = AsyncMock(side_effect=closing_echo(script))
+            return llm
+
+        first = member([self._recall(), self._done("2", {"_raw": "not json"})])
+        second = member([self._done("3", {"markdown": _MARKDOWN, "memory_ids": ["mem-1"]})])
+        chain = MultiLLMProvider([first, second], LLMStrategyConfig(mode="failover"))
+
+        result = await self._run(chain, mock_functions)
+
+        assert "Quarterly planning is owned by the platform team." in result.text
+        assert second.call_with_tools.await_count == 1
+        # The first member was asked for the closing done once: no feedback re-ask to the same model.
+        closing_asks = [
+            c for c in first.call_with_tools.await_args_list if c.kwargs["tool_choice"].function_name == "done"
+        ]
+        assert len(closing_asks) == 1
+
 
 class TestDirectiveLeakageOnEmptyBank:
     """Test that directives don't leak into the answer when the bank has no data.

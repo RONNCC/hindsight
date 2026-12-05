@@ -7,7 +7,9 @@ from typing import Any
 
 import pytest
 
+from hindsight_api.config import LLMStrategyConfig
 from hindsight_api.engine.llm_interface import OutputTooLongError
+from hindsight_api.engine.multi_llm import MultiLLMProvider
 from hindsight_api.engine.reflect.delta_ops import (
     AddSectionOp,
     AppendBlockOp,
@@ -400,6 +402,26 @@ async def test_request_delta_operations_asks_again_when_no_op_reaches_the_docume
     correction = llm.calls[1][3]["content"]
     assert "unknown section_id: gone" in correction
     assert "- prefs: Preferences" in correction
+
+
+class _ChainMember(_ScriptedLLM):
+    """A scripted LLM dressed as a chain member."""
+
+    provider = "scripted"
+    model = "scripted-model"
+    _provider_impl = object()
+
+
+async def test_request_delta_operations_moves_a_refused_reply_to_the_next_chain_member():
+    """A reply the refresh would refuse goes to the next member as the same request, not back as a correction."""
+    first, second = _ChainMember(_UNKNOWN_SECTION), _ChainMember(_KNOWN_SECTION)
+    chain = MultiLLMProvider([first, second], LLMStrategyConfig(mode="failover"))
+
+    op_list = await request_delta_operations(chain, system_prompt="sys", user_prompt="usr", scope="test", document=_DOC)
+
+    assert op_list.operations[0].section_id == "prefs"
+    assert (len(first.calls), len(second.calls)) == (1, 1)
+    assert second.calls[0] == first.calls[0]  # no correction: the member saw the original request
 
 
 async def test_request_delta_operations_leaves_unreachable_ops_alone_without_a_document():

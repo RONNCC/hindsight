@@ -937,6 +937,9 @@ async def _run_reflect_agent_inner(
                 temperature=get_config().llm_temperature_reflect,
                 strict_schema=get_config().llm_strict_schema_reflect_tool_turns,
                 max_completion_tokens=synthesis_max_completion_tokens,
+                # On a fallback chain a document this member botched goes to the next member, not
+                # back to the same one; a single provider ignores it and is re-asked with feedback.
+                accept_reply=lambda reply: _closing_done_usable(reply, answer_as_document),
             )
         except OperationCancelledError:
             raise
@@ -2499,6 +2502,23 @@ def _missing_done_answer(done_call: "LLMToolCall", finish_reason: str | None, as
         return None
     field = "markdown" if as_document else "answer"
     return f"the call has no `{field}`: write the full answer in `{field}`, not only `answer_found`"
+
+
+def _closing_done_usable(reply: LLMToolCallResult, as_document: bool) -> bool:
+    """Whether the closing reply's ``done`` can be read as an answer, for a fallback chain to judge.
+
+    False for a payload that does not decode (:class:`DocumentSectionsInvalidError`) or holds no answer:
+    the cases ``_finish`` would otherwise re-ask the same model about. A reply with no ``done`` is not
+    judged here; ``_finish`` answers it through the standalone prompt.
+    """
+    closing = next((tc for tc in reply.tool_calls if _is_done_tool(tc.name)), None)
+    if closing is None:
+        return True
+    try:
+        _done_arguments(closing, reply.finish_reason)
+    except DocumentSectionsInvalidError:
+        return False
+    return _missing_done_answer(closing, reply.finish_reason, as_document) is None
 
 
 #: Which alias prefix each of done's id fields cites (presentation._LISTS).

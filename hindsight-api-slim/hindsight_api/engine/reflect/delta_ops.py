@@ -515,6 +515,30 @@ async def _call_resampling_a_runaway(
         return await llm.call(messages=messages, scope=scope, **call_kwargs)
 
 
+def _unreachable_ops(outcome: "AppliedDelta") -> list[dict[str, Any]]:
+    """The skipped ops a corrected reference could still land.
+
+    With nothing applied, every skip is quoted back; otherwise only the ones a
+    corrected id can fix — an op skipped for its content would be skipped again.
+    """
+    return [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
+
+
+def _delta_reply_usable(content: str, document: StructuredDocument | None) -> bool:
+    """Whether ``request_delta_operations`` would take this reply without asking again.
+
+    For a fallback chain (``accept_reply``): a member whose reply the refresh would refuse hands the
+    same request to the next member instead of being quoted its own errors.
+    """
+    try:
+        op_list = parse_delta_operation_list(content)
+    except (ValueError, TypeError):
+        return False
+    if document is None or not op_list.operations:
+        return True
+    return not _unreachable_ops(apply_operations(document, op_list.operations))
+
+
 async def request_delta_operations(
     llm: ConfiguredLLMProvider,
     *,
@@ -548,6 +572,10 @@ async def request_delta_operations(
     there is nothing to correct. Before this, the cap error raised straight out and
     the model stayed stale, since a failover chain does not move on for it either.
 
+    On a fallback chain, a reply the refresh would refuse is first handed to the next member
+    (``accept_reply``, ``_delta_reply_usable``) as the same request; the retry below applies to
+    the reply the chain ends up with.
+
     The retry APPENDS to the first request and never rewrites it, so the system
     prompt and the whole document stay a byte-identical prefix and the provider's
     prompt cache still covers them on the second call. The one appended turn the
@@ -570,6 +598,7 @@ async def request_delta_operations(
         "response_format": DeltaOperationList,
         "strict_schema": get_config().llm_strict_schema_reflect,
         "skip_validation": True,
+        "accept_reply": lambda reply: _delta_reply_usable(reply.content, document),
         **call_kwargs,
     }
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
@@ -584,11 +613,7 @@ async def request_delta_operations(
         if document is None or not op_list.operations:
             return op_list
         outcome = apply_operations(document, op_list.operations)
-        # With nothing applied, every skip is quoted back; otherwise only the ones a
-        # corrected id can fix — an op skipped for its content would be skipped again.
-        unreachable = (
-            [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
-        )
+        unreachable = _unreachable_ops(outcome)
         if not unreachable:
             return op_list
         logger.warning(

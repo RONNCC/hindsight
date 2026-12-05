@@ -156,6 +156,32 @@ async def test_every_member_empty_returns_the_empty_reply():
     assert (a.calls, b.calls) == (1, 1)
 
 
+async def test_caller_rejection_of_a_tool_reply_moves_to_the_next_member():
+    """The caller's own test of a usable tool reply (a ``done`` that does not parse) works like the empty-reply one."""
+    a, b = FakeMember("a", _RECALL), FakeMember("b", _RECALL)
+    seen = []
+
+    def only_second_time(result):
+        seen.append(result)
+        return len(seen) > 1
+
+    assert await _failover(a, b).call_with_tools(messages=[], tools=[], accept_reply=only_second_time) is _RECALL
+    assert (a.calls, b.calls) == (1, 1)
+
+
+async def test_caller_rejection_is_not_consulted_for_an_empty_reply():
+    """The built-in empty-reply check comes first, so the caller only judges replies that say something."""
+    a, b = FakeMember("a", _EMPTY), FakeMember("b", _RECALL)
+    seen = []
+
+    def accept(result):
+        seen.append(result)
+        return True
+
+    assert await _failover(a, b).call_with_tools(messages=[], tools=[], accept_reply=accept) is _RECALL
+    assert seen == [_RECALL]
+
+
 # ── cooldown ──────────────────────────────────────────────────────────────────
 
 

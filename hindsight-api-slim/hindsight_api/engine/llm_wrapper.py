@@ -1680,6 +1680,7 @@ class LLMProvider:
         tool_choice: LLMToolChoice = LLM_TOOL_CHOICE_REQUIRED,
         declared_tools: list[dict[str, Any]] | None = None,
         strict_schema: bool = True,
+        accept_reply: Callable[["LLMToolCallResult"], bool] | None = None,
     ) -> "LLMToolCallResult":
         """One turn of a tool-using conversation: the call the model makes next.
 
@@ -1696,6 +1697,10 @@ class LLMProvider:
 
         ``strict_schema`` holds the reply to the schema with the provider's grammar; ``False``
         sends it the soft way (in the prompt), for models that run away under the grammar.
+
+        ``accept_reply`` is for a fallback chain (``MultiLLMProvider``), which asks its next
+        member when it returns False. A single provider has no other member to ask, so it
+        ignores the check and the caller handles the reply itself.
         """
         from .llm_trace import SchemaToolTurn, reset_schema_tool_turn, set_schema_tool_turn
         from .providers import tools_via_schema

@@ -268,15 +268,24 @@ class MultiLLMProvider:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
+        accept_reply: Callable[[Any], bool] | None = None,
         **kwargs: Any,
     ) -> "LLMToolCallResult":
+        """One tool turn, members in order. ``accept_reply`` adds the caller's own test of a
+        usable reply (say, a ``done`` whose document does not parse) to the built-in one."""
+
         # A 200 with neither a tool call nor text gives the caller nothing to act on
         # (Gemini sometimes does this, #6936): try the next member, as for any
         # unusable reply. Text alone is kept: the caller may answer from it, or read a
         # call the model wrote out as text (#6520).
+        def usable(result: "LLMToolCallResult") -> bool:
+            if not (result.tool_calls or (result.content or "").strip()):
+                return False
+            return accept_reply is None or accept_reply(result)
+
         return await self._dispatch(
             "call_with_tools",
-            accept_reply=lambda result: bool(result.tool_calls or (result.content or "").strip()),
+            accept_reply=usable,
             messages=messages,
             tools=tools,
             **kwargs,
