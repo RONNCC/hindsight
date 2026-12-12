@@ -600,3 +600,74 @@ class TestPerOperationExtraBody:
         finally:
             self._clear_extra_body_env()
             clear_config_cache()
+
+
+class TestPerOperationBaseURLProviderGate:
+    """Per-op base_url inheritance must be gated on provider equality.
+
+    Regression: retain/reflect/consolidation fell back to the global
+    memory base_url unconditionally, so a cross-provider slot (e.g. an
+    Anthropic reflect) inherited an OpenAI-compatible proxy URL and
+    posted its own provider's credentials to the wrong host.
+    """
+
+    PROXY = "https://proxy.example.com/v1"
+
+    def _engine(self, **kwargs):
+        from hindsight_api import MemoryEngine
+
+        kwargs.setdefault("memory_llm_provider", "openai")
+        kwargs.setdefault("memory_llm_api_key", "memory-key")
+        kwargs.setdefault("memory_llm_base_url", self.PROXY)
+        for op in ("retain", "reflect", "consolidation"):
+            kwargs.setdefault(f"{op}_llm_api_key", f"{op}-key")
+        return MemoryEngine(skip_llm_verification=True, **kwargs)
+
+    def test_reflect_cross_provider_does_not_inherit_memory_base_url(self):
+        engine = self._engine(reflect_llm_provider="anthropic")
+        assert engine._reflect_llm_config.base_url == ""
+
+    def test_reflect_cross_provider_uses_its_own_default_base_url(self):
+        engine = self._engine(reflect_llm_provider="groq")
+        assert engine._reflect_llm_config.base_url == "https://api.groq.com/openai/v1"
+
+    def test_reflect_same_provider_inherits_memory_base_url(self):
+        engine = self._engine(reflect_llm_provider="openai")
+        assert engine._reflect_llm_config.base_url == self.PROXY
+
+    def test_reflect_same_provider_match_is_case_insensitive(self):
+        engine = self._engine(reflect_llm_provider="OpenAI")
+        assert engine._reflect_llm_config.base_url == self.PROXY
+
+    def test_reflect_explicit_base_url_wins_cross_provider(self):
+        engine = self._engine(
+            reflect_llm_provider="anthropic",
+            reflect_llm_base_url="https://reflect.example.com/v1",
+        )
+        assert engine._reflect_llm_config.base_url == "https://reflect.example.com/v1"
+
+    def test_reflect_explicit_base_url_wins_same_provider(self):
+        engine = self._engine(
+            reflect_llm_provider="openai",
+            reflect_llm_base_url="https://reflect.example.com/v1",
+        )
+        assert engine._reflect_llm_config.base_url == "https://reflect.example.com/v1"
+
+    def test_retain_cross_provider_does_not_inherit_memory_base_url(self):
+        engine = self._engine(retain_llm_provider="anthropic")
+        assert engine._retain_llm_config.base_url == ""
+
+    def test_consolidation_cross_provider_does_not_inherit_memory_base_url(self):
+        engine = self._engine(consolidation_llm_provider="anthropic")
+        assert engine._consolidation_llm_config.base_url == ""
+
+    def test_consolidation_cross_provider_uses_its_own_default_base_url(self):
+        engine = self._engine(consolidation_llm_provider="ollama")
+        assert engine._consolidation_llm_config.base_url == "http://localhost:11434/v1"
+
+    def test_reverse_direction_does_not_inherit_either(self):
+        engine = self._engine(
+            memory_llm_provider="anthropic",
+            reflect_llm_provider="openai",
+        )
+        assert engine._reflect_llm_config.base_url == ""

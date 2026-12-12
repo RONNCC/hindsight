@@ -3101,15 +3101,18 @@ class MemoryEngine(MemoryEngineInterface):
             retain_llm_provider: LLM provider for retain operations. Falls back to memory_llm_provider.
             retain_llm_api_key: API key for retain LLM. Falls back to memory_llm_api_key.
             retain_llm_model: Model for retain operations. Falls back to memory_llm_model.
-            retain_llm_base_url: Base URL for retain LLM. Falls back to memory_llm_base_url.
+            retain_llm_base_url: Base URL for retain LLM. Falls back to memory_llm_base_url only when
+                                retain runs on the memory provider; otherwise the retain provider's default.
             reflect_llm_provider: LLM provider for reflect operations. Falls back to memory_llm_provider.
             reflect_llm_api_key: API key for reflect LLM. Falls back to memory_llm_api_key.
             reflect_llm_model: Model for reflect operations. Falls back to memory_llm_model.
-            reflect_llm_base_url: Base URL for reflect LLM. Falls back to memory_llm_base_url.
+            reflect_llm_base_url: Base URL for reflect LLM. Falls back to memory_llm_base_url only when
+                                reflect runs on the memory provider; otherwise the reflect provider's default.
             consolidation_llm_provider: LLM provider for consolidation operations. Falls back to memory_llm_provider.
             consolidation_llm_api_key: API key for consolidation LLM. Falls back to memory_llm_api_key.
             consolidation_llm_model: Model for consolidation operations. Falls back to memory_llm_model.
-            consolidation_llm_base_url: Base URL for consolidation LLM. Falls back to memory_llm_base_url.
+            consolidation_llm_base_url: Base URL for consolidation LLM. Falls back to memory_llm_base_url only when
+                                consolidation runs on the memory provider; otherwise its provider's default.
             embeddings: Embeddings implementation. If not provided, created from env vars.
             cross_encoder: Cross-encoder model. If not provided, created from env vars.
             decision_engine_for: The decision model each operation asks, by operation (None for none).
@@ -3320,17 +3323,16 @@ class MemoryEngine(MemoryEngineInterface):
         retain_provider = retain_llm_provider or config.retain_llm_provider or memory_llm_provider
         retain_api_key = retain_llm_api_key or config.retain_llm_api_key or memory_llm_api_key
         retain_model = retain_llm_model or config.retain_llm_model or memory_llm_model
-        retain_base_url = retain_llm_base_url or config.retain_llm_base_url or memory_llm_base_url
-        # Apply provider-specific base URL defaults for retain
-        if retain_base_url is None:
-            if retain_provider.lower() == "groq":
-                retain_base_url = "https://api.groq.com/openai/v1"
-            elif retain_provider.lower() == "ollama":
-                retain_base_url = "http://localhost:11434/v1"
-            elif retain_provider.lower() == "ollama-cloud":
-                retain_base_url = "https://ollama.com/v1"
-            else:
-                retain_base_url = ""
+        # A base URL follows its own provider: inherit the global URL only when
+        # this operation runs on the same provider as the memory LLM. Cross-provider,
+        # the global URL would send this provider's credentials to the wrong host
+        # (the same reasoning as the vision slot below).
+        retain_base_url = (
+            retain_llm_base_url
+            or config.retain_llm_base_url
+            or (memory_llm_base_url if (retain_provider or "").lower() == (memory_llm_provider or "").lower() else None)
+            or _provider_default_base_url(retain_provider)
+        )
 
         _retain_base_llm = LLMConfig(
             provider=retain_provider,
@@ -3430,17 +3432,18 @@ class MemoryEngine(MemoryEngineInterface):
         reflect_provider = reflect_llm_provider or config.reflect_llm_provider or memory_llm_provider
         reflect_api_key = reflect_llm_api_key or config.reflect_llm_api_key or memory_llm_api_key
         reflect_model = reflect_llm_model or config.reflect_llm_model or memory_llm_model
-        reflect_base_url = reflect_llm_base_url or config.reflect_llm_base_url or memory_llm_base_url
-        # Apply provider-specific base URL defaults for reflect
-        if reflect_base_url is None:
-            if reflect_provider.lower() == "groq":
-                reflect_base_url = "https://api.groq.com/openai/v1"
-            elif reflect_provider.lower() == "ollama":
-                reflect_base_url = "http://localhost:11434/v1"
-            elif reflect_provider.lower() == "ollama-cloud":
-                reflect_base_url = "https://ollama.com/v1"
-            else:
-                reflect_base_url = ""
+        # A base URL follows its own provider: inherit the global URL only when
+        # this operation runs on the same provider as the memory LLM. Cross-provider,
+        # the global URL would send this provider's credentials to the wrong host
+        # (the same reasoning as the vision slot below).
+        reflect_base_url = (
+            reflect_llm_base_url
+            or config.reflect_llm_base_url
+            or (
+                memory_llm_base_url if (reflect_provider or "").lower() == (memory_llm_provider or "").lower() else None
+            )
+            or _provider_default_base_url(reflect_provider)
+        )
 
         _reflect_base_llm = LLMConfig(
             provider=reflect_provider,
@@ -3553,17 +3556,20 @@ class MemoryEngine(MemoryEngineInterface):
         consolidation_provider = consolidation_llm_provider or config.consolidation_llm_provider or memory_llm_provider
         consolidation_api_key = consolidation_llm_api_key or config.consolidation_llm_api_key or memory_llm_api_key
         consolidation_model = consolidation_llm_model or config.consolidation_llm_model or memory_llm_model
-        consolidation_base_url = consolidation_llm_base_url or config.consolidation_llm_base_url or memory_llm_base_url
-        # Apply provider-specific base URL defaults for consolidation
-        if consolidation_base_url is None:
-            if consolidation_provider.lower() == "groq":
-                consolidation_base_url = "https://api.groq.com/openai/v1"
-            elif consolidation_provider.lower() == "ollama":
-                consolidation_base_url = "http://localhost:11434/v1"
-            elif consolidation_provider.lower() == "ollama-cloud":
-                consolidation_base_url = "https://ollama.com/v1"
-            else:
-                consolidation_base_url = ""
+        # A base URL follows its own provider: inherit the global URL only when
+        # this operation runs on the same provider as the memory LLM. Cross-provider,
+        # the global URL would send this provider's credentials to the wrong host
+        # (the same reasoning as the vision slot below).
+        consolidation_base_url = (
+            consolidation_llm_base_url
+            or config.consolidation_llm_base_url
+            or (
+                memory_llm_base_url
+                if (consolidation_provider or "").lower() == (memory_llm_provider or "").lower()
+                else None
+            )
+            or _provider_default_base_url(consolidation_provider)
+        )
 
         _consolidation_base_llm = LLMConfig(
             provider=consolidation_provider,
