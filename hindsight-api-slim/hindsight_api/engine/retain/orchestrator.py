@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
@@ -32,7 +33,7 @@ from ...metrics import get_metrics_collector
 from ...worker.stage import set_stage
 from ..bank_life import assert_job_bank_alive_on_pool
 from ..chunk_ids import build_chunk_id
-from ..db_utils import acquire_with_retry, retry_with_backoff
+from ..db_utils import acquire_with_retry, is_deadlock, retry_with_backoff
 from ..document_history import (
     DocumentEvent,
     DocumentEventKind,
@@ -946,41 +947,26 @@ async def _insert_facts_and_links(
             f"  Insert unit_entities: {len(unit_entity_pairs)} pairs in {time.perf_counter() - step_start:.3f}s"
         )
 
-        # Create temporal links
+        # Temporal, semantic and causal links, in one insert so the memories they point at
+        # are locked in one ascending pass (#7217). Semantic links can be deferred to the
+        # final ANN pass. Entity links are NOT inserted here: they are deferred to Phase 3
+        # (post-transaction, best-effort) since retrieval uses the unit_entities self-join
+        # instead; they only serve UI visualization.
         step_start = time.perf_counter()
-        temporal_link_count = await link_creation.create_temporal_links_batch(conn, bank_id, unit_ids, ops=ops)
-        log_buffer.append(f"  Temporal links: {temporal_link_count} links in {time.perf_counter() - step_start:.3f}s")
-
-        # Create semantic links (within-batch + pre-computed ANN from Phase 1)
-        if skip_semantic_links:
-            log_buffer.append("  Semantic links: skipped (deferred to final ANN pass)")
-            semantic_link_count = 0
-        else:
-            step_start = time.perf_counter()
-            embeddings_for_links = [fact.embedding for fact in processed_facts]
-            semantic_link_count = await link_creation.create_semantic_links_batch(
-                conn,
-                bank_id,
-                unit_ids,
-                embeddings_for_links,
-                threshold=config.semantic_link_min_similarity,
-                pre_computed_ann_links=semantic_ann_links,
-                ops=ops,
-            )
-            log_buffer.append(
-                f"  Semantic links: {semantic_link_count} links in {time.perf_counter() - step_start:.3f}s"
-            )
-
-        # NOTE: Entity links are NOT inserted here. They are deferred to
-        # Phase 3 (post-transaction, best-effort) since retrieval uses the
-        # unit_entities self-join instead. Entity links only serve UI visualization.
-
-        # Create causal links
-        step_start = time.perf_counter()
-        causal_link_count = await link_creation.create_causal_links_batch(
-            conn, bank_id, unit_ids, processed_facts, ops=ops
+        link_counts = await link_creation.create_links_batch(
+            conn,
+            bank_id,
+            unit_ids,
+            processed_facts,
+            semantic_threshold=None if skip_semantic_links else config.semantic_link_min_similarity,
+            pre_computed_ann_links=semantic_ann_links,
+            ops=ops,
         )
-        log_buffer.append(f"  Causal links: {causal_link_count} links in {time.perf_counter() - step_start:.3f}s")
+        semantic_note = " (semantic deferred to final ANN pass)" if skip_semantic_links else ""
+        log_buffer.append(
+            f"  Links: {link_counts.temporal} temporal, {link_counts.semantic} semantic, "
+            f"{link_counts.causal} causal{semantic_note} in {time.perf_counter() - step_start:.3f}s"
+        )
 
     # Map results back to original content items. Use processed_facts (not
     # extracted_facts) because unit_ids has 1:1 alignment with processed_facts —
@@ -3057,6 +3043,17 @@ async def _streaming_retain_batch(
     # attribution, so texts from different banks must not share a request.
     coalescing_embedder = CoalescingEmbedder(embeddings_model)
 
+    # Each chunk's place in its own content item, for the prompt's "Chunk: i/n" line (#7305).
+    # A slice of an oversized document (`full_document_body` set) continues the document's numbering
+    # from `chunk_index_offset`, but its total is unknown: the slices are cut one at a time.
+    is_slice = full_document_body is not None
+    content_chunk_count: Counter[int] = Counter(chunk_to_content)
+    seen_per_content: Counter[int] = Counter()
+    chunk_position: list[int] = []
+    for content_idx in chunk_to_content:
+        chunk_position.append(seen_per_content[content_idx] + (chunk_index_offset if is_slice else 0))
+        seen_per_content[content_idx] += 1
+
     # ---- LLM Producer ----
     # Fires all chunk extractions as concurrent tasks (bounded by the LLM
     # semaphore inside fact_extraction to 32 concurrent).  As each completes
@@ -3081,6 +3078,8 @@ async def _streaming_retain_batch(
                 observation_scopes=source.observation_scopes,
                 context_before=before,
                 context_after=after,
+                document_chunk_index=chunk_position[global_idx],
+                document_chunk_count=None if is_slice else content_chunk_count[chunk_to_content[global_idx]],
             )
             # Attribute this chunk's extraction LLM call to its document, so the
             # trace row carries document_id (a document accrues one such trace
@@ -3426,10 +3425,14 @@ async def _streaming_retain_batch(
             f"processing {len(batch_extracted)} facts from {len(batch)} chunks"
         )
 
+        log_len_before_write = len(log_buffer)
+
         async def _run_mini_batch_db_work() -> None:
             # Allow clearing combined_content after the doc-tracking call so
             # subsequent batches don't carry the per-document text in memory.
             nonlocal combined_content
+            # Runs again after a deadlock: drop what the rolled-back attempt logged.
+            del log_buffer[log_len_before_write:]
             entity_resolver.discard_pending_stats()
             mb_start = time.perf_counter()
 
@@ -3625,11 +3628,6 @@ async def _streaming_retain_batch(
                             )
                             log_buffer.append(f"[streaming] Document {effective_doc_id} tracked (full content)")
                             document_cleared = True
-                        doc_tracking_done[0] = True
-                        # Memory: combined_content is no longer needed after
-                        # this first-batch tracking call. Release it so the
-                        # remaining consumer batches don't pin the string.
-                        combined_content = ""
                     else:
                         # --- Later batches: verify we still own the document ---
                         # If another request took over (cascade-deleted our doc and
@@ -3732,6 +3730,13 @@ async def _streaming_retain_batch(
 
                 logger.info(f"[streaming] Phase 2 (write transaction): {time.perf_counter() - p2_start:.3f}s")
 
+                # Only once the transaction committed: a deadlock rolls the tracking back,
+                # and the write runs again needing the full text.
+                if not doc_tracking_done[0]:
+                    doc_tracking_done[0] = True
+                    # Memory: the remaining consumer batches don't need the document text.
+                    combined_content = ""
+
                 # The write TXN above committed the transactional-outbox row in the
                 # same transaction as this batch's facts. Record it so the post-loop
                 # fallback doesn't queue a duplicate delivery.
@@ -3764,11 +3769,17 @@ async def _streaming_retain_batch(
                 for content_ids in batch_result_ids:
                     all_unit_ids.extend(content_ids)
 
+        # A deadlock victim's transaction rolled back, nothing else: write again with the
+        # facts already extracted. Failing the task instead makes the worker's retry pay for
+        # the LLM extraction again (#7218). This write was retried on every transient error
+        # until 5aa3de601 dropped it, expecting sorted inserts to prevent deadlocks; lock-order
+        # cycles still happen (#7216, #7217). Timeouts stay with the task-level retry: retrying
+        # them in place right away added I/O to an already struggling database.
         if db_semaphore is not None:
             async with db_semaphore:
-                await _run_mini_batch_db_work()
+                await retry_with_backoff(_run_mini_batch_db_work, retry_if=is_deadlock)
         else:
-            await _run_mini_batch_db_work()
+            await retry_with_backoff(_run_mini_batch_db_work, retry_if=is_deadlock)
 
         # Memory: after DB write, clear the batch-local lists that hold extracted
         # facts and embedding vectors. These can be large (384 floats per fact ×
@@ -4788,11 +4799,13 @@ async def _try_delta_retain(
 
             return True
 
+        # Deadlock victim: write again with the facts already extracted, as the streaming
+        # path does — see the comment there for why only deadlocks (#7218).
         if db_semaphore is not None:
             async with db_semaphore:
-                delta_committed = await _run_delta_db_work()
+                delta_committed = await retry_with_backoff(_run_delta_db_work, retry_if=is_deadlock)
         else:
-            delta_committed = await _run_delta_db_work()
+            delta_committed = await retry_with_backoff(_run_delta_db_work, retry_if=is_deadlock)
         if not delta_committed:
             # The document moved while this delta was extracting. This batch wrote
             # nothing (earlier batches did, and stay); the streaming path redoes the
@@ -5220,6 +5233,10 @@ def _build_delta_contents(
             # Unchanged neighbours too: an appended reply must see the turn it answers (#6645).
             context_before=new_chunks_with_contents.get(original_chunk_idx - 1, ""),
             context_after=new_chunks_with_contents.get(original_chunk_idx + 1, ""),
+            document_chunk_index=original_chunk_idx,
+            # The highest index, not the map's size: a frozen append reads only the document's last
+            # stored chunks, so the map can hold fewer entries than the document has chunks.
+            document_chunk_count=max(new_chunks_with_contents) + 1,
         )
         delta_contents.append(delta_content)
         delta_chunk_map[len(delta_contents) - 1] = original_chunk_idx

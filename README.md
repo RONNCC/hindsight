@@ -12,7 +12,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 <br/>
 <p align="center">
- <a href="https://www.star-history.com/hindsightai/hindsight"><img src="https://api.star-history.com/badge?repo=hindsightai/hindsight&type=rank" alt="Star History Rank" /> <img src="https://api.star-history.com/badge?repo=hindsightai/hindsight&type=trending" alt="GitHub Trending Repository of the Day" /></a>
+ <a href="https://www.star-history.com/hindsightai/hindsight"><img src="https://api.star-history.com/badge?repo=hindsightai/hindsight&type=rank" alt="Star History Rank" /> <img src="https://api.star-history.com/badge?repo=vectorize-io/hindsight&type=trending" alt="GitHub Trending Repository of the Day" /></a>
 </p>
 
 </div>
@@ -190,7 +190,7 @@ from hindsight import HindsightServer, HindsightClient
 
 with HindsightServer(
     llm_provider="openai",
-    llm_model="gpt-5-mini",
+    llm_model="gpt-6-luna",
     llm_api_key=os.environ["OPENAI_API_KEY"]
 ) as server:
     client = HindsightClient(base_url=server.url)
@@ -227,7 +227,7 @@ client = wrap_openai(
 # Hindsight recalls relevant memories before the call
 # and retains the conversation after it.
 response = client.chat.completions.create(
-    model="gpt-5-mini",
+    model="gpt-6-luna",
     messages=[{"role": "user", "content": "What do you know about me?"}],
 )
 ```

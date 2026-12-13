@@ -40,13 +40,13 @@ import {
   Code,
   Ban,
   Trash2,
-  FileText,
   Download,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { DocumentChunkModal } from "./document-chunk-modal";
 import { withBasePath } from "@/lib/base-path";
 import { formatDurationMs, operationDurationMs } from "@/lib/relative-time";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 interface Operation {
   id: string;
@@ -146,6 +146,15 @@ const STATUS_FILTER_VALUES = [
   "failed",
   "cancelled",
 ] as const;
+
+/** The status badge's colour, as a dot for the status filter. */
+const STATUS_DOT: Record<string, string> = {
+  pending: "bg-amber-500",
+  processing: "bg-blue-500",
+  completed: "bg-emerald-500",
+  failed: "bg-red-500",
+  cancelled: "bg-gray-500",
+};
 
 // The five job calls, from the memory-bank API or the knowledge-bank one: the same job table and
 // shapes, but a knowledge bank's jobs are only served under /knowledge-banks.
@@ -533,6 +542,25 @@ export function BankOperationsView({
   const selectedStartedAt = selectedRow?.started_at ?? selectedOperation?.started_at;
   const selectedEndedAt = selectedRow?.completed_at ?? selectedOperation?.completed_at;
 
+  // While the open operation is still pending or processing, re-read it on its own timer so the
+  // badge, progress and Cancel button follow it (#7107). Watching the polled list row is not
+  // enough: the list hides batch parents (`excludeParents`) and only holds the current page.
+  const selectedId = selectedOperation?.operation_id;
+  const selectedLive =
+    selectedOperation?.status === "pending" || selectedOperation?.status === "processing";
+  useEffect(() => {
+    if (!dialogOpen || !currentBank || !selectedId || !selectedLive) return;
+    const timer = setInterval(() => {
+      ops
+        .get(currentBank, selectedId, { includePayload: payloadLoadedFor === selectedId })
+        .then((details) =>
+          setSelectedOperation((cur) => (cur?.operation_id === selectedId ? details : cur))
+        )
+        .catch(() => {});
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [dialogOpen, currentBank, selectedId, selectedLive, ops, payloadLoadedFor]);
+
   const handleDeleteOperation = async (operationId: string) => {
     if (!currentBank) return;
 
@@ -699,21 +727,24 @@ export function BankOperationsView({
               </SelectContent>
             </Select>
           )}
-          <div className="flex max-w-full gap-1 overflow-x-auto bg-muted p-1 rounded-lg">
-            {STATUS_FILTER_VALUES.map((filter) => (
-              <button
-                key={filter ?? "all"}
-                onClick={() => handleFilterChange(filter)}
-                className={`shrink-0 whitespace-nowrap px-3 py-1.5 text-sm font-medium rounded-md transition-colors ${
-                  statusFilter === filter
-                    ? "bg-background shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {filter ? formatStatus(filter) : statusLabels.all}
-              </button>
-            ))}
-          </div>
+          <Select
+            value={statusFilter ?? "all"}
+            onValueChange={(val) => handleFilterChange(val === "all" ? null : val)}
+          >
+            <SelectTrigger className="h-9 w-[150px] text-sm" aria-label={t("table.status")}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {STATUS_FILTER_VALUES.map((filter) => (
+                <SelectItem key={filter ?? "all"} value={filter ?? "all"}>
+                  <span className="inline-flex items-center gap-2">
+                    {filter && <span className={`w-2 h-2 rounded-full ${STATUS_DOT[filter]}`} />}
+                    {filter ? formatStatus(filter) : statusLabels.all}
+                  </span>
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
       </div>
       <div>
@@ -1077,22 +1108,22 @@ export function BankOperationsView({
                             )
                           }
                         >
-                          <FileText className="w-3 h-3 mr-1" />
+                          <FEATURE_ICONS.documents className="w-3 h-3 mr-1" />
                           {t("viewDocument")}
                         </Button>
                       )}
                       {/* Export archives are downloadable straight from the completed
                           operation — the stored file is proxied through the CP so the
                           browser gets an attachment. */}
-                      {selectedOperation.result_metadata?.download_url && (
+                      {selectedOperation.result_metadata?.storage_key && (
                         <Button
                           variant="outline"
                           size="sm"
                           className="text-xs"
                           onClick={() => {
                             const url = withBasePath(
-                              `/api/files/download?path=${encodeURIComponent(
-                                String(selectedOperation.result_metadata?.download_url)
+                              `/api/files/download?key=${encodeURIComponent(
+                                String(selectedOperation.result_metadata?.storage_key)
                               )}`
                             );
                             const a = document.createElement("a");

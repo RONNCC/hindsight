@@ -3,17 +3,10 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useTranslations } from "next-intl";
 import { client } from "@/lib/api";
+import { formatLocalDate } from "@/lib/relative-time";
 import { useBank } from "@/lib/bank-context";
 import { Button } from "@/components/ui/button";
-import {
-  ChevronLeft,
-  ChevronRight,
-  ChevronsLeft,
-  ChevronsRight,
-  List,
-  ScatterChart,
-  Users,
-} from "lucide-react";
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import {
   Table,
@@ -28,6 +21,7 @@ import { convertHindsightGraphData, GraphNode } from "./graph-data";
 import { TimelineView } from "./data-view";
 import { MemoryDetailModal } from "./memory-detail-modal";
 import { TagFilterInput } from "./tag-filter-input";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type MemoryRow = Awaited<ReturnType<typeof client.listMemories>>["items"][number];
 
@@ -285,7 +279,7 @@ export function EntitiesView() {
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            <ScatterChart className="w-4 h-4" />
+            <FEATURE_ICONS.relations className="w-4 h-4" />
             {t("viewRelations")}
           </button>
           <button
@@ -296,7 +290,7 @@ export function EntitiesView() {
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            <List className="w-4 h-4" />
+            <FEATURE_ICONS.list className="w-4 h-4" />
             {t("viewList")}
           </button>
         </div>
@@ -321,10 +315,7 @@ export function EntitiesView() {
               heatLegendLabel={recencyLookup ? t("heatLegendLabel") : undefined}
               heatLegendEndpoints={
                 recencyLookup
-                  ? [
-                      new Date(recencyLookup.minT).toISOString().slice(0, 10),
-                      new Date(recencyLookup.maxT).toISOString().slice(0, 10),
-                    ]
+                  ? [formatLocalDate(recencyLookup.minT), formatLocalDate(recencyLookup.maxT)]
                   : undefined
               }
               sizeLegendLabel={t("sizeLegendLabel")}
@@ -448,7 +439,7 @@ export function EntitiesView() {
           ) : (
             <div className="flex items-center justify-center py-20">
               <div className="text-center">
-                <Users className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
+                <FEATURE_ICONS.entities className="w-10 h-10 mx-auto mb-3 text-muted-foreground/50" />
                 <div className="text-sm text-muted-foreground">{t("noEntitiesFound")}</div>
                 <div className="text-xs text-muted-foreground mt-1">
                   {t("noEntitiesDescription")}

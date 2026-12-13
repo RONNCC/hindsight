@@ -211,6 +211,7 @@ async def _create_page(
     content: str = _PAGE_CONTENT,
     name: str = "Conventions",
     tags: list[str] | None = None,
+    response_schema: dict[str, Any] | None = None,
 ) -> str:
     """A delta-mode page with a stored grounding, as a real refresh would leave it."""
     model = await memory.create_mental_model(
@@ -220,7 +221,7 @@ async def _create_page(
         content=content,
         tags=tags,
         request_context=request_context,
-        trigger={"mode": "delta", "refresh_after_consolidation": True},
+        trigger={"mode": "delta", "refresh_after_consolidation": True, "response_schema": response_schema},
     )
     # Stamp the grounding and the watermark a real refresh would have left behind.
     await conn.execute(
@@ -1120,6 +1121,105 @@ async def test_full_mode_needs_no_unsay_pass(
     await memory.delete_bank(bank_id, request_context=request_context)
 
 
+async def test_full_refresh_empties_a_page_whose_whole_source_is_gone(
+    memory: MemoryEngine, request_context: RequestContext, monkeypatch, patch_reflect
+):
+    """A full refresh with nothing in scope must still notice the page's source was deleted (#7230).
+
+    It used to keep the page as it was and store this run's empty based_on beside it.
+    Full is the default mode and never checked the grounding, so the deleted claims
+    stayed on the page for good.
+    """
+    bank_id = f"test-retract-full-empty-{uuid.uuid4().hex[:8]}"
+    await _ensure_bank(memory, bank_id, request_context)
+    gone_id = str(uuid.uuid4())
+
+    pool = await memory._get_pool()
+    async with pool.acquire() as conn:
+        mm_id = await _create_page(
+            memory,
+            conn,
+            bank_id,
+            request_context,
+            based_on={"world": [_fact(gone_id, "Autocommit is disabled.", "world")]},
+            content=f"## Conventions\n\nAutocommit is disabled. [{gone_id}]\n",
+        )
+        await conn.execute(
+            f"UPDATE {fq_store_table('mental_models')} SET trigger = $3::jsonb WHERE bank_id = $1 AND id = $2",
+            bank_id,
+            mm_id,
+            json.dumps({"mode": "full", "refresh_after_consolidation": True}),
+        )
+
+    patch_reflect(memory, text="")
+    _patch_op_calls(monkeypatch, memory, retraction_ops=[], delta_ops=[])
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=bank_id, mental_model_id=mm_id, request_context=request_context
+    )
+
+    assert refreshed is not None
+    assert refreshed["content"].strip() == ""
+    stored = await memory.get_mental_model(bank_id, mm_id, detail="full", request_context=request_context)
+    assert based_on_fact_ids(stored["reflect_response"]["based_on"]) == []
+
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
+async def test_a_kept_page_keeps_what_it_cites(
+    memory: MemoryEngine, request_context: RequestContext, monkeypatch, patch_reflect
+):
+    """A full refresh that keeps the page stores the page's grounding, not its own empty one (#7230).
+
+    Here the source is gone but the rebuild waits on a pending fact, and nothing is in
+    scope, so the page is kept. Storing this run's empty based_on beside it would leave a
+    page citing nothing, and the refresh after consolidation could not notice its source
+    is gone.
+    """
+    bank_id = f"test-retract-full-keep-{uuid.uuid4().hex[:8]}"
+    await _ensure_bank(memory, bank_id, request_context)
+    gone_id = str(uuid.uuid4())
+
+    pool = await memory._get_pool()
+    async with pool.acquire() as conn:
+        mm_id = await _create_page(
+            memory,
+            conn,
+            bank_id,
+            request_context,
+            based_on={"world": [_fact(gone_id, "Autocommit is disabled.", "world")]},
+        )
+        # Out of the page's scope (it reads observations only), but still pending: it
+        # defers the rebuild without giving the refresh anything to read.
+        pending = await _insert_memory(memory, conn, bank_id, "Autocommit is disabled.")
+        await conn.execute(
+            f"UPDATE {fq_store_table('memory_units')} SET consolidated_at = NULL WHERE bank_id = $1 AND id = $2",
+            bank_id,
+            pending,
+        )
+        await conn.execute(
+            f"UPDATE {fq_store_table('mental_models')} SET trigger = $3::jsonb WHERE bank_id = $1 AND id = $2",
+            bank_id,
+            mm_id,
+            json.dumps({"mode": "full", "fact_types": ["observation"], "exclude_mental_models": True}),
+        )
+
+    patch_reflect(memory, text="")
+    _patch_op_calls(monkeypatch, memory, retraction_ops=[], delta_ops=[])
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=bank_id, mental_model_id=mm_id, request_context=request_context
+    )
+
+    assert refreshed is not None
+    assert "Autocommit is disabled" in refreshed["content"], "the rebuild is deferred: the page is kept"
+    stored = await memory.get_mental_model(bank_id, mm_id, detail="full", request_context=request_context)
+    assert stored["reflect_response"]["outcome"] == "content_preserved_no_new_facts"
+    assert based_on_fact_ids(stored["reflect_response"]["based_on"]) == [gone_id]
+
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
 def test_grounding_that_resolves_to_nothing_is_unresolvable():
     """Every cited fact missing: the page's whole source is gone, so it is rebuilt."""
     based_on = {"observation": [_fact("a"), _fact("b"), _fact("c")]}
@@ -1184,6 +1284,55 @@ async def test_page_whose_whole_source_was_deleted_is_emptied(
     assert refreshed["content"].strip() == ""
     stored = await memory.get_mental_model(bank_id, mm_id, detail="full", request_context=request_context)
     assert based_on_fact_ids(stored["reflect_response"]["based_on"]) == []
+
+    await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.asyncio
+async def test_page_with_a_response_schema_whose_whole_source_was_deleted_is_emptied(
+    memory: MemoryEngine, request_context: RequestContext, monkeypatch, patch_reflect
+):
+    """An emptied page has no structured view to extract: the refresh succeeds and clears it (#7277).
+
+    It used to send the empty page to structured-output extraction, which refuses empty
+    text, so the refresh failed as retryable and the worker retried it forever.
+    """
+    bank_id = f"test-retract-gone-schema-{uuid.uuid4().hex[:8]}"
+    await _ensure_bank(memory, bank_id, request_context)
+    gone_id = str(uuid.uuid4())
+    schema = {"type": "object", "properties": {"rules": {"type": "array", "items": {"type": "string"}}}}
+
+    pool = await memory._get_pool()
+    async with pool.acquire() as conn:
+        mm_id = await _create_page(
+            memory,
+            conn,
+            bank_id,
+            request_context,
+            based_on={"world": [_fact(gone_id, "Autocommit is disabled.", "world")]},
+            content=f"## Conventions\n\nAutocommit is disabled. [{gone_id}]\n",
+            response_schema=schema,
+        )
+        await conn.execute(
+            f"UPDATE {fq_store_table('mental_models')} SET reflect_response = reflect_response || $3::jsonb "
+            f"WHERE bank_id = $1 AND id = $2",
+            bank_id,
+            mm_id,
+            json.dumps({"structured_output": {"rules": ["Autocommit is disabled."]}}),
+        )
+
+    patch_reflect(memory, text="")
+    _patch_op_calls(monkeypatch, memory, retraction_ops=[], delta_ops=[])
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=bank_id, mental_model_id=mm_id, request_context=request_context
+    )
+
+    assert refreshed is not None
+    assert refreshed["content"].strip() == ""
+    stored = await memory.get_mental_model(bank_id, mm_id, detail="full", request_context=request_context)
+    assert stored["reflect_response"].get("structured_output") is None, "the deleted source's rules must go too"
+    assert "refresh_skipped" not in stored["reflect_response"]
 
     await memory.delete_bank(bank_id, request_context=request_context)
 

@@ -3080,6 +3080,42 @@ export type FileRetainResponse = {
 };
 
 /**
+ * GetMemoryUnitsRequest
+ *
+ * Request body for fetching several memory units by ID.
+ */
+export type GetMemoryUnitsRequest = {
+  /**
+   * Ids
+   *
+   * Memory unit IDs to fetch, at most 100. Duplicates are fetched once.
+   */
+  ids: Array<string>;
+};
+
+/**
+ * GetMemoryUnitsResponse
+ *
+ * Memory units fetched by ID, keyed by ID, plus the IDs that were not returned.
+ */
+export type GetMemoryUnitsResponse = {
+  /**
+   * Items
+   *
+   * Each found memory unit keyed by its ID, with the same fields GET /memories/{memory_id} returns.
+   */
+  items: {
+    [key: string]: MemoryUnitResponse;
+  };
+  /**
+   * Missing
+   *
+   * IDs not returned: they do not exist in this bank or are outside the caller's access, the cases where GET /memories/{memory_id} answers 404.
+   */
+  missing: Array<string>;
+};
+
+/**
  * GraphDataResponse
  *
  * Response model for graph data endpoint.
@@ -5946,6 +5982,60 @@ export type MentalModelRetraction = {
    * Why removal was postponed, when it was. Re-ingested facts return under new ids once consolidation catches up, so a retraction seen while facts are still pending is not acted on — removing content before the replacements land would delete claims that are still true.
    */
   deferred_reason?: string | null;
+};
+
+/**
+ * MentalModelSearchResponse
+ *
+ * Ranked mental model search results (BM25 + vector, RRF-fused).
+ */
+export type MentalModelSearchResponse = {
+  /**
+   * Results
+   */
+  results: Array<MentalModelSearchResult>;
+  /**
+   * Total
+   */
+  total: number;
+};
+
+/**
+ * MentalModelSearchResult
+ *
+ * One hybrid-search hit: a mental model and its fused relevance score.
+ */
+export type MentalModelSearchResult = {
+  /**
+   * Id
+   */
+  id: string;
+  /**
+   * Name
+   */
+  name: string;
+  /**
+   * Source Query
+   *
+   * The question the mental model answers.
+   */
+  source_query?: string | null;
+  /**
+   * Snippet
+   *
+   * The mental model's opening text. One whose body is still empty says so in words — 'No content yet.' — rather than coming back blank.
+   */
+  snippet: string;
+  /**
+   * Score
+   *
+   * Rank-fusion score in 0..1, where 1.0 means every search arm placed this mental model first. It reflects where it ranked for this query, not how well its text matched, so it is only comparable within one result set.
+   */
+  score: number;
+  /**
+   * Updated At
+   */
+  updated_at?: string | null;
 };
 
 /**
@@ -10313,6 +10403,46 @@ export type PreviewPromptResponses = {
 
 export type PreviewPromptResponse = PreviewPromptResponses[keyof PreviewPromptResponses];
 
+export type GetMemoriesData = {
+  body: GetMemoryUnitsRequest;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/memories/get";
+};
+
+export type GetMemoriesErrors = {
+  /**
+   * The bank does not exist.
+   */
+  404: unknown;
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type GetMemoriesError = GetMemoriesErrors[keyof GetMemoriesErrors];
+
+export type GetMemoriesResponses = {
+  /**
+   * Successful Response
+   */
+  200: GetMemoryUnitsResponse;
+};
+
+export type GetMemoriesResponse = GetMemoriesResponses[keyof GetMemoriesResponses];
+
 export type GetMemoryData = {
   body?: never;
   headers?: {
@@ -11165,6 +11295,78 @@ export type CreateMentalModelResponses = {
 
 export type CreateMentalModelResponse2 =
   CreateMentalModelResponses[keyof CreateMentalModelResponses];
+
+export type SearchMentalModelsData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query: {
+    /**
+     * Q
+     *
+     * Search query
+     */
+    q: string;
+    /**
+     * Limit
+     *
+     * Maximum results to return. Values above 50 are trimmed to 50.
+     */
+    limit?: number;
+    /**
+     * Tags
+     *
+     * Only return pages carrying these tags (matched per `tags_match`, like recall).
+     */
+    tags?: Array<string> | null;
+    /**
+     * Tags Match
+     *
+     * How `tags` match a page's tags: any, all, any_strict, all_strict, exact. 'any'/'all' also return untagged pages; the _strict modes and 'exact' do not.
+     */
+    tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
+    /**
+     * Tag Groups
+     *
+     * JSON-encoded compound tag filter, same shape as recall's `tag_groups`, e.g. `[{"or":[{"tags":["user:kate"],"match":"all_strict"},{"tags":["team"]}]}]`. Top-level groups are AND-ed, and AND-ed with `tags`.
+     */
+    tag_groups?: string | null;
+  };
+  url: "/v1/default/banks/{bank_id}/mental-models/search";
+};
+
+export type SearchMentalModelsErrors = {
+  /**
+   * The bank does not exist.
+   */
+  404: unknown;
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type SearchMentalModelsError = SearchMentalModelsErrors[keyof SearchMentalModelsErrors];
+
+export type SearchMentalModelsResponses = {
+  /**
+   * Successful Response
+   */
+  200: MentalModelSearchResponse;
+};
+
+export type SearchMentalModelsResponse =
+  SearchMentalModelsResponses[keyof SearchMentalModelsResponses];
 
 export type DeleteMentalModelData = {
   body?: never;
@@ -12454,9 +12656,15 @@ export type ListDocumentsData = {
      */
     tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
     /**
+     * Tag Groups
+     *
+     * Compound tag filter as a JSON-encoded list of tag groups — the same shape `tag_groups` takes in a recall body (leaves {tags, match, resolve} and {and: [...]}, {or: [...]}, {not: ...}; groups are AND-ed). Mutually exclusive with `tags`.
+     */
+    tag_groups?: string | null;
+    /**
      * Time Field
      *
-     * Time axis to filter and order by: `created_at` (when the document first arrived) or `updated_at` (its last write, the default ordering). Filtering and ordering both follow `time_field`, and rows with no value on that column are excluded — so `total` counts only rows carrying that timestamp, and can be 0 on a bank that is not empty.
+     * Time axis to filter and order by: `created_at` (when the document first arrived) or `updated_at` (its last write, the default ordering). Every write, a tag change included, moves a document up the `updated_at` order, so page by `created_at` (or `cursor`) for an order that holds still. Filtering and ordering both follow `time_field`, and rows with no value on that column are excluded — so `total` counts only rows carrying that timestamp, and can be 0 on a bank that is not empty.
      */
     time_field?: "created_at" | "updated_at" | null;
     /**

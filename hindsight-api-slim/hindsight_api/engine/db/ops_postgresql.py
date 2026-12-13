@@ -379,8 +379,10 @@ class PostgreSQLOps(DataAccessOps):
         # concurrent DELETE until our transaction commits and is held through the
         # deferred check, and the INSERT only takes links whose endpoints are in
         # the locked set, so rows that already vanished are dropped. Folding it
-        # into the one INSERT keeps this to a single round-trip — no extra query
-        # and no surrounding transaction needed. (Oracle's FK is immediate, so its
+        # into the one INSERT keeps a batch of up to chunk_size links to a single
+        # round-trip. A larger batch takes all its locks first (below), which only
+        # holds across its statements inside the caller's transaction — every
+        # caller runs in one. (Oracle's FK is immediate, so its
         # own bulk_insert_links drops a vanished endpoint's link at insert time.)
         from ..schema import fq_store_table
 
@@ -390,6 +392,17 @@ class PostgreSQLOps(DataAccessOps):
         types = [lnk[2] for lnk in sorted_links]
         weights = [lnk[3] for lnk in sorted_links]
         entity_ids = [lnk[4] for lnk in sorted_links]
+
+        if len(sorted_links) > chunk_size:
+            # Each chunk below locks its own endpoints ascending, but chunk two can need
+            # an id below one chunk one already holds. Against a delete locking the same
+            # units ascending that deadlocks (#7217), so take every endpoint first, in
+            # one ascending pass; the chunks then find their locks already held.
+            await conn.execute(
+                f"SELECT id FROM {mu_table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR KEY SHARE",
+                sorted({str(x) for x in from_ids} | {str(x) for x in to_ids}),
+                timeout=300,
+            )
 
         for chunk_start in range(0, len(sorted_links), chunk_size):
             chunk_end = min(chunk_start + chunk_size, len(sorted_links))
@@ -1074,16 +1087,23 @@ class PostgreSQLOps(DataAccessOps):
         per_entity_limit: int,
         window: UpdatedWindow,
     ) -> str:
+        # Ranks on ids alone and fetches the wide columns for the top $3 only,
+        # so the GROUP BY sort never carries text/context/tags (issue #7314).
+        # Each *_expanded step re-sorts its <= $3 rows in the order the arm
+        # returned before that change: the timeout fallback in link expansion
+        # cuts the union with a bare LIMIT, so the order decides which rows stay.
+        # `id` breaks score ties: entity scores are small integer counts, so ties
+        # at the LIMIT are common, and without it the plan picked which tied
+        # rows made the cut. Causal is already deterministic (ORDER BY mu.id).
         return f"""
             seed_entities AS (
                 SELECT DISTINCT ue.entity_id
                 FROM {ue_table} ue
                 WHERE ue.unit_id = ANY($1::uuid[])
             ),
-            entity_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       COUNT(DISTINCT se.entity_id)::float AS score,
-                       'entity'::text AS source
+            entity_scored AS (
+                SELECT t.unit_id AS id,
+                       COUNT(DISTINCT se.entity_id)::float AS score
                 FROM seed_entities se
                 CROSS JOIN LATERAL (
                     SELECT ue_target.unit_id
@@ -1103,10 +1123,15 @@ class PostgreSQLOps(DataAccessOps):
                     ORDER BY ue_target.unit_id DESC
                     LIMIT {per_entity_limit}
                 ) t
-                JOIN {mu_table} mu ON mu.id = t.unit_id
-                GROUP BY mu.id
-                ORDER BY score DESC
+                GROUP BY t.unit_id
+                ORDER BY score DESC, id
                 LIMIT $3
+            ),
+            entity_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       es.score, 'entity'::text AS source
+                FROM entity_scored es JOIN {mu_table} mu ON mu.id = es.id
+                ORDER BY es.score DESC, es.id
             )"""
 
     def build_semantic_causal_cte(
@@ -1115,18 +1140,16 @@ class PostgreSQLOps(DataAccessOps):
         mu_table: str,
         window: UpdatedWindow,
     ) -> str:
-        # Exact v0.5.6 query shape: GROUP BY + MAX(weight) for semantic,
-        # DISTINCT ON for causal.
+        # GROUP BY + MAX(weight) for semantic, DISTINCT ON for causal — on ids
+        # only, then joined back to memory_units for the top $3 (issue #7314).
+        # Grouping or sorting the wide columns themselves spilled every call to
+        # temp files under PostgreSQL's default 4MB work_mem. Oracle's arms
+        # already take this shape, because it cannot GROUP BY its CLOBs.
         return f"""
-            semantic_expanded AS (
-                SELECT
-                    {memory_unit_columns(indent=20)},
-                    MAX(weight) AS score,
-                    'semantic'::text AS source
+            semantic_scored AS (
+                SELECT id, MAX(weight) AS score
                 FROM (
-                    SELECT
-                        {memory_unit_columns("mu", indent=24)},
-                        ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml
                     JOIN {mu_table} mu ON mu.id = ml.to_unit_id
                     WHERE ml.from_unit_id = ANY($1::uuid[])
@@ -1135,9 +1158,7 @@ class PostgreSQLOps(DataAccessOps):
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                     UNION ALL
-                    SELECT
-                        {memory_unit_columns("mu", indent=24)},
-                        ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml
                     JOIN {mu_table} mu ON mu.id = ml.from_unit_id
                     WHERE ml.to_unit_id = ANY($1::uuid[])
@@ -1146,15 +1167,18 @@ class PostgreSQLOps(DataAccessOps):
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                 ) sem_raw
-                GROUP BY {memory_unit_columns(indent=25)}
-                ORDER BY score DESC
+                GROUP BY id
+                ORDER BY score DESC, id
                 LIMIT $3
             ),
-            causal_expanded AS (
-                SELECT DISTINCT ON (mu.id)
-                    {memory_unit_columns("mu", indent=20)},
-                    ml.weight AS score,
-                    'causal'::text AS source
+            semantic_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       ss.score, 'semantic'::text AS source
+                FROM semantic_scored ss JOIN {mu_table} mu ON mu.id = ss.id
+                ORDER BY ss.score DESC, ss.id
+            ),
+            causal_scored AS (
+                SELECT DISTINCT ON (mu.id) mu.id, ml.weight AS score
                 FROM {ml_table} ml
                 JOIN {mu_table} mu ON ml.to_unit_id = mu.id
                 WHERE ml.from_unit_id = ANY($1::uuid[])
@@ -1163,6 +1187,12 @@ class PostgreSQLOps(DataAccessOps):
                   {window.clause("mu")}
                 ORDER BY mu.id, ml.weight DESC
                 LIMIT $3
+            ),
+            causal_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       cs.score, 'causal'::text AS source
+                FROM causal_scored cs JOIN {mu_table} mu ON mu.id = cs.id
+                ORDER BY mu.id
             )"""
 
     async def expand_observations(
@@ -1236,6 +1266,14 @@ class PostgreSQLOps(DataAccessOps):
         # Every predicate, score expression, ordering, limit, and the window bind
         # positions are exactly the two previous statements', now sharing one
         # snapshot. The caller splits the unioned rows by `source`.
+        #
+        # Every arm ranks on ids and fetches the wide memory_units columns only
+        # for the rows that survive its LIMIT (issue #7314). `candidates` used to
+        # carry text/context/tags/source_memory_ids and was read twice, so
+        # PostgreSQL materialized it: thousands of wide rows that spilled to temp
+        # files under the default 4MB work_mem on most calls. Now it is read once
+        # (by `scored`), so it is inlined, and only the top $2 ids are joined back.
+        # Ranking ties break on id, so the same rows make the cut on every plan.
         all_rows = await conn.fetch(
             f"""
             WITH seed_sources AS (
@@ -1277,9 +1315,7 @@ class PostgreSQLOps(DataAccessOps):
                 ) o
             ),
             candidates AS (
-                SELECT
-                    {memory_unit_columns("mu", indent=20)},
-                    mu.source_memory_ids
+                SELECT mu.id, mu.source_memory_ids
                 FROM {mu_table} mu
                 JOIN candidate_ids ci ON ci.id = mu.id
                 WHERE mu.fact_type = 'observation'
@@ -1292,54 +1328,60 @@ class PostgreSQLOps(DataAccessOps):
                 CROSS JOIN LATERAL unnest(c.source_memory_ids) AS s(source_id)
                 JOIN connected_sources cs ON cs.source_id = s.source_id
                 GROUP BY c.id
+                ORDER BY score DESC, c.id
+                LIMIT $2
             ),
             observation_entity_expanded AS (
                 SELECT
-                    {memory_unit_columns("c", indent=20)},
+                    {memory_unit_columns("mu", indent=20)},
                     sc.score,
                     'entity'::text AS source
-                FROM candidates c
-                JOIN scored sc ON sc.id = c.id
-                ORDER BY sc.score DESC
-                LIMIT $2
+                FROM scored sc
+                JOIN {mu_table} mu ON mu.id = sc.id
+                ORDER BY sc.score DESC, sc.id
             ),
-            -- Exact v0.5.6 query shape: GROUP BY + MAX(weight) for semantic,
-            -- DISTINCT ON for causal, hardcoded to fact_type='observation'.
-            semantic_expanded AS (
-                SELECT
-                    {memory_unit_columns(indent=20)},
-                    MAX(weight) AS score,
-                    'semantic'::text AS source
+            -- GROUP BY + MAX(weight) for semantic, DISTINCT ON for causal,
+            -- hardcoded to fact_type='observation', ids first and columns after.
+            semantic_scored AS (
+                SELECT id, MAX(weight) AS score
                 FROM (
-                    SELECT {memory_unit_columns("mu", indent=27)},
-                           ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml JOIN {mu_table} mu ON mu.id = ml.to_unit_id
                     WHERE ml.from_unit_id = ANY($1::uuid[])
                       AND ml.link_type = 'semantic' AND mu.fact_type = 'observation'
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                     UNION ALL
-                    SELECT {memory_unit_columns("mu", indent=27)},
-                           ml.weight
+                    SELECT mu.id, ml.weight
                     FROM {ml_table} ml JOIN {mu_table} mu ON mu.id = ml.from_unit_id
                     WHERE ml.to_unit_id = ANY($1::uuid[])
                       AND ml.link_type = 'semantic' AND mu.fact_type = 'observation'
                       AND mu.id != ALL($1::uuid[])
                       {window.clause("mu")}
                 ) sem_raw
-                GROUP BY {memory_unit_columns(indent=25)}
-                ORDER BY score DESC LIMIT $2
+                GROUP BY id
+                ORDER BY score DESC, id LIMIT $2
             ),
-            causal_expanded AS (
-                SELECT DISTINCT ON (mu.id)
-                    {memory_unit_columns("mu", indent=20)},
-                    ml.weight AS score, 'causal'::text AS source
+            semantic_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       ss.score, 'semantic'::text AS source
+                FROM semantic_scored ss JOIN {mu_table} mu ON mu.id = ss.id
+                ORDER BY ss.score DESC, ss.id
+            ),
+            causal_scored AS (
+                SELECT DISTINCT ON (mu.id) mu.id, ml.weight AS score
                 FROM {ml_table} ml JOIN {mu_table} mu ON ml.to_unit_id = mu.id
                 WHERE ml.from_unit_id = ANY($1::uuid[])
                   AND ml.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                   AND mu.fact_type = 'observation'
                   {window.clause("mu")}
                 ORDER BY mu.id, ml.weight DESC LIMIT $2
+            ),
+            causal_expanded AS (
+                SELECT {memory_unit_columns("mu", indent=23)},
+                       cs.score, 'causal'::text AS source
+                FROM causal_scored cs JOIN {mu_table} mu ON mu.id = cs.id
+                ORDER BY mu.id
             )
             SELECT * FROM observation_entity_expanded
             UNION ALL

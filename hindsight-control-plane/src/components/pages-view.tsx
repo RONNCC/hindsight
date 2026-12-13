@@ -44,16 +44,15 @@ import {
   ChevronRight,
   Download,
   FilePlus,
-  FileText,
   Folder,
   FolderOpen,
   FolderPlus,
   Info,
   Pencil,
   Search,
-  SlidersHorizontal,
   Trash2,
   X,
+  Settings2,
 } from "lucide-react";
 import { Spinner } from "@/components/ui/spinner";
 import { formatAbsoluteDateTime, formatRelativeTime } from "@/lib/relative-time";
@@ -74,6 +73,7 @@ import {
   attachmentUrl,
   type RetainedAttachment,
 } from "@/components/ui/inline-attachment-text";
+import { FEATURE_ICONS } from "@/lib/feature-icons";
 
 type PageDetail = Awaited<ReturnType<typeof client.getPage>>;
 
@@ -186,7 +186,7 @@ export function PagesView() {
   // Editing the open page's options (name / source query). Tags and the rest of
   // the retrieval scope live on the backing mental model — see optionsMmId.
   const [editing, setEditing] = useState(false);
-  const [editForm, setEditForm] = useState({ name: "", sourceQuery: "" });
+  const [editForm, setEditForm] = useState({ name: "", sourceQuery: "", parentId: "" });
   const [savingEdit, setSavingEdit] = useState(false);
 
   // `silent` skips the loading spinner so the background auto-refresh poll
@@ -492,6 +492,7 @@ export function PagesView() {
       name: selected.name,
       // `description` carries the page's source query (the question that rebuilds it).
       sourceQuery: selected.description ?? "",
+      parentId: allNodes.find((n) => n.id === selected.id)?.parent_id ?? "",
     });
     setEditing(true);
   };
@@ -504,10 +505,15 @@ export function PagesView() {
       // so omitting it preserves whatever scope the page has. Sending the field
       // from a dialog that no longer shows it would clear every page's scope on
       // an unrelated rename.
+      // `parent_id` only when the folder changed, so a rename never moves the page (#7220).
+      const parentId = editForm.parentId || null;
+      const moved = parentId !== (allNodes.find((n) => n.id === selected.id)?.parent_id ?? null);
       await client.updatePageNode(currentBank, selected.id, {
         name: editForm.name.trim(),
         source_query: editForm.sourceQuery.trim(),
+        ...(moved ? { parent_id: parentId } : {}),
       });
+      if (moved && parentId) setExpanded((prev) => new Set(prev).add(parentId));
       setEditing(false);
       await loadTree();
       // Pull the (possibly re-synthesizing) page back into its open tab.
@@ -588,7 +594,7 @@ export function PagesView() {
                   : "border-border text-muted-foreground hover:text-foreground"
               }`}
             >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <Settings2 className="w-3.5 h-3.5" />
             </button>
           </div>
           {currentBank && advancedOpen && (
@@ -676,7 +682,7 @@ export function PagesView() {
                       : "text-muted-foreground hover:bg-background/50"
                   }`}
                 >
-                  <FileText className="w-3.5 h-3.5 flex-shrink-0" />
+                  <FEATURE_ICONS.pages className="w-3.5 h-3.5 flex-shrink-0" />
                   <span className="truncate max-w-[160px]">{tb.name}</span>
                   <button
                     className="rounded p-0.5 opacity-0 group-hover:opacity-100 hover:bg-muted hover:text-foreground"
@@ -771,7 +777,7 @@ export function PagesView() {
                     onClick={() => setOptionsMmId(selectedMmId)}
                     className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground hover:underline"
                   >
-                    <SlidersHorizontal className="w-3 h-3" />
+                    <Settings2 className="w-3 h-3" />
                     {t("mentalModelOptions")}
                   </button>
                 )}
@@ -840,7 +846,7 @@ export function PagesView() {
           ) : (
             <div className="flex items-center justify-center h-full min-h-[480px] px-6 text-center">
               <div>
-                <FileText className="w-8 h-8 mx-auto mb-3 text-muted-foreground opacity-60" />
+                <FEATURE_ICONS.pages className="w-8 h-8 mx-auto mb-3 text-muted-foreground opacity-60" />
                 <div className="text-sm text-muted-foreground">{t("selectPagePrompt")}</div>
               </div>
             </div>
@@ -940,6 +946,27 @@ export function PagesView() {
                 className="min-h-[100px]"
               />
               <p className="text-xs text-muted-foreground">{t("editSourceQueryHint")}</p>
+            </div>
+            <div className="space-y-2">
+              <label className="text-sm font-medium text-foreground">{t("fieldParent")}</label>
+              <Select
+                value={editForm.parentId || "__root__"}
+                onValueChange={(v) =>
+                  setEditForm({ ...editForm, parentId: v === "__root__" ? "" : v })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__root__">{t("rootFolder")}</SelectItem>
+                  {folders.map((f) => (
+                    <SelectItem key={f.id} value={f.id}>
+                      {f.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
           </div>
           <DialogFooter>
@@ -1081,7 +1108,7 @@ export function TreeRow({
         ) : (
           <>
             <span className="w-3.5 flex-shrink-0" />
-            <FileText className="w-4 h-4 flex-shrink-0 text-muted-foreground" />
+            <FEATURE_ICONS.pages className="w-4 h-4 flex-shrink-0 text-muted-foreground" />
           </>
         )}
         <div className="min-w-0 flex-1">

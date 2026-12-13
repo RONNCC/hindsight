@@ -198,6 +198,9 @@ import type {
   GetKnowledgePassageMediaResponses,
   GetLivenessData,
   GetLivenessResponses,
+  GetMemoriesData,
+  GetMemoriesErrors,
+  GetMemoriesResponses,
   GetMemoriesTimeseriesData,
   GetMemoriesTimeseriesErrors,
   GetMemoriesTimeseriesResponses,
@@ -356,6 +359,9 @@ import type {
   SearchKnowledgeBaseData,
   SearchKnowledgeBaseErrors,
   SearchKnowledgeBaseResponses,
+  SearchMentalModelsData,
+  SearchMentalModelsErrors,
+  SearchMentalModelsResponses,
   SearchPagesData,
   SearchPagesErrors,
   SearchPagesResponses,
@@ -857,6 +863,23 @@ export const previewPrompt = <ThrowOnError extends boolean = false>(
   });
 
 /**
+ * Get memory units by ID
+ *
+ * Get up to 100 memory units by ID in one request, each with the same fields GET /memories/{memory_id} returns, keyed by ID. An ID that does not exist or is outside the caller's access is listed in `missing` and does not stop the others. A malformed ID fails the request with 400.
+ */
+export const getMemories = <ThrowOnError extends boolean = false>(
+  options: Options<GetMemoriesData, ThrowOnError>
+) =>
+  (options.client ?? client).post<GetMemoriesResponses, GetMemoriesErrors, ThrowOnError>({
+    url: "/v1/default/banks/{bank_id}/memories/get",
+    ...options,
+    headers: {
+      "Content-Type": "application/json",
+      ...options.headers,
+    },
+  });
+
+/**
  * Get memory unit
  *
  * Get a single memory unit by ID with all its metadata including entities and tags. Note: the 'history' field is deprecated and always returns an empty list - use GET /memories/{memory_id}/history instead.
@@ -1116,6 +1139,20 @@ export const createMentalModel = <ThrowOnError extends boolean = false>(
       ...options.headers,
     },
   });
+
+/**
+ * Hybrid search over mental models (BM25 + vector)
+ *
+ * Hybrid search across all of a bank's mental models, including the ones that back pages: a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. No reranker — tuned for latency.
+ */
+export const searchMentalModels = <ThrowOnError extends boolean = false>(
+  options: Options<SearchMentalModelsData, ThrowOnError>
+) =>
+  (options.client ?? client).get<
+    SearchMentalModelsResponses,
+    SearchMentalModelsErrors,
+    ThrowOnError
+  >({ url: "/v1/default/banks/{bank_id}/mental-models/search", ...options });
 
 /**
  * Delete mental model

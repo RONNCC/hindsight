@@ -711,10 +711,12 @@ class RecallRequest(BaseModel):
     @field_validator("query")
     @classmethod
     def validate_query_not_empty(cls, v: str) -> str:
-        from ..engine.search.retrieval import tokenize_query
-
-        if not tokenize_query(v):
-            raise ValueError("query must contain at least one word character after normalization")
+        # Blank is a broken request. A query with no words ("?", "...", emoji) is a normal chat
+        # message, so the engine answers it with no results instead (#7274). This used to reject
+        # wordless queries too (#632), as a guard for a keyword-search crash #632 fixed in the
+        # engine; the guard outlived the crash and turned agents' "?" messages into HTTP 422.
+        if not v.strip():
+            raise ValueError("query must not be blank")
         return v
 
     @model_validator(mode="after")
@@ -2644,6 +2646,31 @@ class MemoryUnitResponse(OpenRowModel):
     )
 
 
+MAX_MEMORY_IDS_PER_GET = 100
+
+
+class GetMemoryUnitsRequest(BaseModel):
+    """Request body for fetching several memory units by ID."""
+
+    ids: list[str] = Field(
+        min_length=1,
+        max_length=MAX_MEMORY_IDS_PER_GET,
+        description=f"Memory unit IDs to fetch, at most {MAX_MEMORY_IDS_PER_GET}. Duplicates are fetched once.",
+    )
+
+
+class GetMemoryUnitsResponse(BaseModel):
+    """Memory units fetched by ID, keyed by ID, plus the IDs that were not returned."""
+
+    items: dict[str, MemoryUnitResponse] = Field(
+        description="Each found memory unit keyed by its ID, with the same fields GET /memories/{memory_id} returns."
+    )
+    missing: list[str] = Field(
+        description="IDs not returned: they do not exist in this bank or are outside the caller's access, "
+        "the cases where GET /memories/{memory_id} answers 404."
+    )
+
+
 class ListMemoryUnitsResponse(BaseModel):
     """Response model for list memory units endpoint."""
 
@@ -3848,6 +3875,35 @@ class PageSearchResponse(BaseModel):
     """Ranked page search results (BM25 + vector, RRF-fused)."""
 
     results: list[PageSearchResult]
+    total: int
+
+
+class MentalModelSearchResult(BaseModel):
+    """One hybrid-search hit: a mental model and its fused relevance score."""
+
+    id: str
+    name: str
+    source_query: str | None = Field(default=None, description="The question the mental model answers.")
+    snippet: str = Field(
+        description=(
+            "The mental model's opening text. One whose body is still empty says so in words — "
+            "'No content yet.' — rather than coming back blank."
+        )
+    )
+    score: float = Field(
+        description=(
+            "Rank-fusion score in 0..1, where 1.0 means every search arm placed this mental model first. "
+            "It reflects where it ranked for this query, not how well its text matched, so it is only "
+            "comparable within one result set."
+        )
+    )
+    updated_at: str | None = None
+
+
+class MentalModelSearchResponse(BaseModel):
+    """Ranked mental model search results (BM25 + vector, RRF-fused)."""
+
+    results: list[MentalModelSearchResult]
     total: int
 
 
@@ -5568,6 +5624,44 @@ def _register_routes(app: FastAPI):
         except Exception as e:
             raise _internal_error(e, f"/v1/default/banks/{bank_id}/prompts/preview")
 
+    @app.post(
+        "/v1/default/banks/{bank_id}/memories/get",
+        summary="Get memory units by ID",
+        description=(
+            f"Get up to {MAX_MEMORY_IDS_PER_GET} memory units by ID in one request, each with the same fields "
+            "GET /memories/{memory_id} returns, keyed by ID. An ID that does not exist or is outside the "
+            "caller's access is listed in `missing` and does not stop the others. A malformed ID fails the "
+            "request with 400."
+        ),
+        operation_id="get_memories",
+        response_model=GetMemoryUnitsResponse,
+        response_model_exclude_unset=True,
+        tags=["Memory"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_get_memories(
+        bank_id: str,
+        request: GetMemoryUnitsRequest,
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Get several memory units by ID."""
+        try:
+            found = await app.state.memory.get_memory_units(
+                bank_id=bank_id,
+                memory_ids=request.ids,
+                request_context=request_context,
+            )
+            await _attach_to_memories(app.state.memory, bank_id, list(found.items.values()), request_context)
+            return {"items": found.items, "missing": found.missing}
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"/v1/default/banks/{bank_id}/memories/get")
+
     @app.get(
         "/v1/default/banks/{bank_id}/memories/{memory_id}",
         summary="Get memory unit",
@@ -6671,6 +6765,51 @@ def _register_routes(app: FastAPI):
             raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models")
 
     @app.get(
+        "/v1/default/banks/{bank_id}/mental-models/search",
+        response_model=MentalModelSearchResponse,
+        summary="Hybrid search over mental models (BM25 + vector)",
+        description=(
+            "Hybrid search across all of a bank's mental models, including the ones that back pages: "
+            "a full-text (BM25) match and a vector-similarity match, Reciprocal-Rank-Fusion fused. "
+            "No reranker — tuned for latency."
+        ),
+        operation_id="search_mental_models",
+        tags=["Mental Models"],
+        responses=_BANK_NOT_FOUND_RESPONSES,
+    )
+    async def api_search_mental_models(
+        http_request: Request,
+        bank_id: str,
+        q: str = Query(..., description="Search query", min_length=1),
+        limit: Annotated[
+            int, Query(ge=1, description="Maximum results to return. Values above 50 are trimmed to 50."), trim_to(50)
+        ] = 10,
+        tag_filter: PageTagFilter = Depends(_page_tag_filter),
+        request_context: RequestContext = Depends(get_request_context),
+    ):
+        """Return mental models ranked by fused BM25 + vector relevance."""
+        try:
+            results = await run_cancellable_on_disconnect(
+                http_request,
+                request_context,
+                app.state.memory.search_mental_models(
+                    bank_id=bank_id, query=q, limit=limit, tag_filter=tag_filter, request_context=request_context
+                ),
+                operation="search_mental_models",
+                bank_id=bank_id,
+            )
+            return MentalModelSearchResponse(
+                results=[MentalModelSearchResult(**r) for r in results],
+                total=len(results),
+            )
+        except OperationValidationError as e:
+            raise HTTPException(status_code=e.status_code, detail=e.reason)
+        except (AuthenticationError, HTTPException):
+            raise
+        except Exception as e:
+            raise _internal_error(e, f"GET /v1/default/banks/{bank_id}/mental-models/search")
+
+    @app.get(
         "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}",
         response_model=MentalModelResponse,
         summary="Get mental model",
@@ -7262,6 +7401,7 @@ def _register_routes(app: FastAPI):
         responses=_BANK_NOT_FOUND_RESPONSES,
     )
     async def api_search_pages(
+        http_request: Request,
         bank_id: str,
         q: str = Query(..., description="Search query", min_length=1),
         limit: Annotated[
@@ -7272,8 +7412,14 @@ def _register_routes(app: FastAPI):
     ):
         """Return pages ranked by fused BM25 + vector relevance."""
         try:
-            results = await app.state.memory.search_pages(
-                bank_id=bank_id, query=q, limit=limit, tag_filter=tag_filter, request_context=request_context
+            results = await run_cancellable_on_disconnect(
+                http_request,
+                request_context,
+                app.state.memory.search_pages(
+                    bank_id=bank_id, query=q, limit=limit, tag_filter=tag_filter, request_context=request_context
+                ),
+                operation="search_pages",
+                bank_id=bank_id,
             )
             return PageSearchResponse(
                 results=[PageSearchResult(**r) for r in results],
@@ -7664,11 +7810,14 @@ def _register_routes(app: FastAPI):
         tags_match: TagsMatch = Query(
             "any_strict", description="How to match tags: 'any', 'all', 'any_strict', 'all_strict', 'exact'"
         ),
+        tag_groups: str | None = Query(default=None, description=_TAG_GROUPS_QUERY_DESCRIPTION),
         time_field: DocumentTimeField | None = Query(
             default=None,
             description=(
                 "Time axis to filter and order by: `created_at` (when the document first arrived) or "
-                "`updated_at` (its last write, the default ordering). " + _TIME_WINDOW_NOTE
+                "`updated_at` (its last write, the default ordering). Every write, a tag change included, moves a document up the "
+                "`updated_at` order, so page by `created_at` (or `cursor`) for an order that holds still. "
+                + _TIME_WINDOW_NOTE
             ),
         ),
         start_date: str | None = Query(None, description="Filter from this ISO datetime (inclusive)"),
@@ -7697,6 +7846,7 @@ def _register_routes(app: FastAPI):
             q: Case-insensitive substring filter on document ID or text (unindexed, for browsing)
             tags: Filter documents by tags
             tags_match: How to match tags (any, all, any_strict, all_strict, exact)
+            tag_groups: JSON compound tag filter (same shape as recall); not with tags
             time_field: Time axis to filter and order by (created_at, updated_at)
             start_date: Inclusive lower bound on time_field (ISO-8601)
             end_date: Exclusive upper bound on time_field (ISO-8601)
@@ -7710,6 +7860,7 @@ def _register_routes(app: FastAPI):
                 search_query=q,
                 tags=tags,
                 tags_match=tags_match,
+                tag_groups=_parse_tag_groups_query(tag_groups, tags),
                 time_field=time_field,
                 start_date=_parse_iso_datetime(start_date, "start_date"),
                 end_date=_parse_iso_datetime(end_date, "end_date"),

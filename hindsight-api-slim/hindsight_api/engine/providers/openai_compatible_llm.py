@@ -63,7 +63,7 @@ from hindsight_api.engine.providers.openai_compatible_headers import (
     with_openai_compatible_user_agent,
     with_openrouter_attribution,
 )
-from hindsight_api.engine.providers.tools_via_schema import native_call_reply
+from hindsight_api.engine.providers.tools_via_schema import native_call_reply, with_schema_on_turn
 from hindsight_api.engine.remote_retry import jittered_backoff
 from hindsight_api.engine.response_models import (
     BatchRequest,
@@ -624,22 +624,74 @@ def _content_text(content: Any) -> str:
     return ""
 
 
-def _prepend_text(content: Any, text: str) -> Any:
-    """``text`` put in front of a message's text, keeping any image/file parts.
+def _append_text(content: Any, text: str) -> Any:
+    """``text`` put after a message's text, keeping any image/file parts.
 
-    A part list (multimodal) gets it in its first text part, or in a new text part when
-    the message is images only.
+    After, not in front: the last user turn of a tool loop opens with the previous turn's tool
+    result, which the next turn sends again, so text put in front of it broke the provider's
+    cached prefix there on every turn (#6422). A part list (multimodal) gets it in its last
+    text part, or in a new text part when the message is images only.
     """
     if isinstance(content, str):
-        return f"{text}\n\n{content}"
+        return f"{content}\n\n{text}"
     parts = list(content)
-    for i, part in enumerate(parts):
+    for i in range(len(parts) - 1, -1, -1):
+        part = parts[i]
         if isinstance(part, dict) and part.get("type") in _TEXT_PART_TYPES:
-            parts[i] = {**part, "text": f"{text}\n\n{part.get('text', '')}"}
+            parts[i] = {**part, "text": f"{part.get('text', '')}\n\n{text}"}
             return parts
     # Responses-API parts are typed input_*; chat parts are plain.
     responses_shape = any(isinstance(p, dict) and str(p.get("type", "")).startswith("input_") for p in parts)
-    return [{"type": "input_text" if responses_shape else "text", "text": text}, *parts]
+    return [*parts, {"type": "input_text" if responses_shape else "text", "text": text}]
+
+
+#: ``data:<media type>;base64,<payload>`` — the OpenAI-style image part's URL form.
+_DATA_URI_RE = re.compile(r"^data:[\w.+-]+/[\w.+-]+;base64,(?P<data>.*)$", re.DOTALL)
+
+
+def _to_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Translate OpenAI-style content-part lists into Ollama's native /api/chat shape.
+
+    Native ``/api/chat`` takes ``content`` as a plain string and images as a
+    sibling ``images`` list of bare base64 (no ``data:`` prefix); a part list in
+    ``content`` is rejected with "cannot unmarshal array" (#6353). Text parts
+    are joined in order; string-content messages pass through untouched. Parts
+    Ollama has no field for (URL images, PDFs) raise ``ValueError``.
+    """
+    converted: list[dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            converted.append(message)
+            continue
+        texts: list[str] = []
+        images: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            kind = part.get("type")
+            if kind in _TEXT_PART_TYPES:
+                texts.append(part.get("text", ""))
+            elif kind == "image_url":
+                match = _DATA_URI_RE.match((part.get("image_url") or {}).get("url", ""))
+                if match is None:
+                    # Ollama only takes inline base64; it cannot fetch a URL.
+                    raise ValueError("Ollama native API needs images as base64 data URIs, got a URL")
+                images.append(match.group("data"))
+            else:
+                # Ollama has no document input. Failing beats silently retaining a
+                # memory with the PDF missing from it.
+                name = (part.get("file") or {}).get("filename") if kind == "file" else None
+                raise ValueError(
+                    f"Ollama cannot read {kind!r} attachments{f' ({name})' if name else ''}; "
+                    "only images are supported. Use a provider with document input (e.g. Gemini, Anthropic) "
+                    "as the vision provider, or send the document's text instead."
+                )
+        native = {**message, "content": "\n\n".join(t for t in texts if t)}
+        if images:
+            native["images"] = images
+        converted.append(native)
+    return converted
 
 
 def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -663,7 +715,7 @@ def _ensure_json_word_in_user_message(messages: list[dict[str, Any]]) -> list[di
         return normalized
 
     last_user = user_indexes[-1]
-    normalized[last_user]["content"] = _prepend_text(normalized[last_user]["content"], JSON_MODE_USER_HINT)
+    normalized[last_user]["content"] = _append_text(normalized[last_user]["content"], JSON_MODE_USER_HINT)
     return normalized
 
 
@@ -1389,7 +1441,10 @@ class OpenAICompatibleLLM(LLMInterface):
                         f"\n\n{_SCHEMA_INSTRUCTION}\n{json.dumps(schema, separators=(',', ':'), ensure_ascii=False)}"
                     )
 
-                    if call_params["messages"] and call_params["messages"][0].get("role") == "system":
+                    on_turn = with_schema_on_turn(call_params["messages"], schema_msg)
+                    if on_turn is not None:
+                        call_params["messages"] = on_turn
+                    elif call_params["messages"] and call_params["messages"][0].get("role") == "system":
                         first_msg = call_params["messages"][0]
                         if isinstance(first_msg, dict) and isinstance(first_msg.get("content"), str):
                             first_msg["content"] += schema_msg
@@ -1792,7 +1847,7 @@ class OpenAICompatibleLLM(LLMInterface):
         # Build request payload
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": messages,
+            "messages": _to_ollama_messages(messages),
             "stream": False,
             # Disable thinking by default (qwen3.5, etc.). Override via
             # extra_body, e.g. {"think": "low"} for gpt-oss models (see #3246).
@@ -2007,13 +2062,17 @@ class OpenAICompatibleLLM(LLMInterface):
 
             except UpstreamHTTPError as e:
                 last_exception = e
-                if attempt < max_retries:
+                # Ollama answers a request it cannot serve (prompt over the context, bad
+                # schema, unknown model) with a 4xx that resending fails the same way; each
+                # retry also re-reads the whole prompt (#7260). Only 408/429/5xx may pass.
+                retryable = e.status_code >= 500 or e.status_code in (408, 429)
+                if retryable and attempt < max_retries:
                     logger.warning(f"Ollama HTTP error (attempt {attempt + 1}/{max_retries + 1}): {e.status_code}")
                     backoff = min(initial_backoff * (2**attempt), max_backoff)
                     await asyncio.sleep(backoff)
                     continue
                 else:
-                    logger.error(f"Ollama HTTP error after {max_retries + 1} attempts: {e}")
+                    logger.error(f"Ollama HTTP error after {attempt + 1} attempts: {e}")
                     raise
 
             # Connection failures and per-phase timeouts (aiohttp raises the latter as

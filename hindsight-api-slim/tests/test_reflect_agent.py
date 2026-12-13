@@ -32,6 +32,7 @@ from hindsight_api.engine.reflect.agent import (
     _is_done_tool,
     _normalize_tool_name,
     _process_done_tool,
+    _with_cited_handles,
     run_reflect_agent,
 )
 from hindsight_api.engine.reflect.models import TokenUsageSummary
@@ -547,7 +548,9 @@ class TestReflectAgentMocked:
             assert "respond in that SAME language" not in messages[0]["content"]
             assert "Respond exclusively in English" not in messages[0]["content"]
             assert messages[1]["role"] == "user"
-            assert messages[1]["content"].startswith("张伟负责什么工作？")
+            # The current time opens the message (#6422); the question follows it.
+            assert messages[1]["content"].startswith("## Current Date and Time")
+            assert "\n\n张伟负责什么工作？" in messages[1]["content"]
             assert "Respond exclusively in English" in messages[1]["content"]
             # The done tool schema is the last thing the model reads before writing the
             # answer; its own "SAME language" rule has to go too, or it wins from there.
@@ -603,6 +606,8 @@ class TestReflectAgentMocked:
         assert all(call.kwargs["temperature"] == 0.17 for call in mock_llm.call_with_tools.await_args_list)
         rewrite_user_msg = mock_llm.call.await_args.kwargs["messages"][1]["content"]
         assert "Target budget: 8 tokens" in rewrite_user_msg
+        # What to keep depends on what was asked, so the rewrite sees the question (#7247).
+        assert "Question:\ntest query\n\nText to rewrite:" in rewrite_user_msg
         assert result.usage.total_tokens == 150
         assert result.llm_trace[-1].scope == "final_rewrite"
 
@@ -660,6 +665,8 @@ class TestReflectAgentMocked:
         assert mock_llm.call.await_count == 2
         rewrite_user_msg = mock_llm.call.await_args.kwargs["messages"][1]["content"]
         assert "Target budget: 8 tokens" in rewrite_user_msg
+        # What to keep depends on what was asked, so the rewrite sees the question (#7247).
+        assert "Question:\ntest query\n\nText to rewrite:" in rewrite_user_msg
         # Uncapped transport on the rewrite as well -- the budget is a prompt target (#3365).
         assert mock_llm.call.await_args.kwargs["max_completion_tokens"] is None
         assert mock_llm.call.await_args.kwargs["temperature"] == 0.17
@@ -882,6 +889,52 @@ class TestReflectAgentMocked:
         for tool in first_turn["declared_tools"]:
             assert "recall" not in json.dumps(tool).lower(), tool["function"]["name"]
         mock_functions["recall_fn"].assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "include_recall,source_facts,store_text,offered",
+        [
+            (False, False, True, False),  # page refresh: only observation ids, nothing behind them
+            (False, True, True, True),  # observations carry source facts, which have chunks
+            (True, False, True, True),
+            (True, False, False, False),  # no document text stored
+        ],
+    )
+    async def test_expand_offered_only_when_some_id_has_text_behind_it(
+        self, mock_llm, mock_functions, include_recall, source_facts, store_text, offered
+    ):
+        """An observation has no chunk or document: expanding one returns the observation again (#7257)."""
+        mock_llm.call_with_tools.side_effect = closing_echo(
+            [
+                LLMToolCallResult(
+                    tool_calls=[LLMToolCall(id="s", name="search_observations", arguments={"query": "q"})],
+                    finish_reason="tool_calls",
+                ),
+                LLMToolCallResult(
+                    tool_calls=[LLMToolCall(id="d", name="done", arguments={"answer": "Nothing is recorded."})],
+                    finish_reason="tool_calls",
+                ),
+            ]
+        )
+
+        await run_reflect_agent(
+            llm_config=mock_llm,
+            bank_id="test-bank",
+            query="test query",
+            bank_profile={"name": "Test", "mission": "Testing"},
+            include_observations=True,
+            include_recall=include_recall,
+            store_document_text=store_text,
+            observations_show_source_facts=source_facts,
+            budget="high",
+            max_iterations=5,
+            **mock_functions,
+        )
+
+        first_turn = mock_llm.call_with_tools.await_args_list[0].kwargs
+        declared = {t["function"]["name"] for t in first_turn["declared_tools"]}
+        assert ("expand" in declared) is offered
+        assert ("expand()" in first_turn["messages"][0]["content"]) is offered
 
     @pytest.mark.asyncio
     async def test_short_circuited_agent_may_still_retrieve_on_a_free_turn(self, mock_llm, mock_functions):
@@ -1674,7 +1727,33 @@ class TestReflectAgentMocked:
         # directive instead.
         assert mock_llm.call.await_args.kwargs["max_completion_tokens"] is None
         final_prompt = mock_llm.call.await_args.kwargs["messages"][1]["content"]
-        assert f"approximately {cap} tokens" in final_prompt
+        assert f"under {cap} tokens" in final_prompt
+
+    @pytest.mark.asyncio
+    async def test_wall_timeout_logs_the_trace_so_far(self, mock_llm, mock_functions, caplog):
+        """A run cut off mid-call still logs the calls it made (#7310)."""
+
+        async def recall_then_hang(*args, **kwargs):
+            if mock_llm.call_with_tools.await_count > 1:
+                await asyncio.Event().wait()
+            return LLMToolCallResult(
+                tool_calls=[LLMToolCall(id="1", name="recall", arguments={"query": "q"})],
+                finish_reason="tool_calls",
+            )
+
+        mock_llm.call_with_tools.side_effect = recall_then_hang
+        with caplog.at_level(logging.INFO), pytest.raises(TimeoutError):
+            async with asyncio.timeout(3):
+                await run_reflect_agent(
+                    llm_config=mock_llm,
+                    bank_id="test-bank",
+                    query="test query",
+                    bank_profile={"name": "Test", "mission": "Testing"},
+                    reflect_id="rid",
+                    **mock_functions,
+                )
+        line = next(r.getMessage() for r in caplog.records if "[REFLECT rid] interrupted" in r.getMessage())
+        assert "iterations=1 |" in line and "tools=[recall(" in line
 
     @pytest.mark.asyncio
     async def test_max_iterations_reached(self, mock_llm, mock_functions):
@@ -2168,6 +2247,8 @@ class TestOverBudgetDocumentTrim:
 
         assert result.text == "## Ops\n\nShort."
         assert mock_llm.call.await_count == 1
+        # A page's trim sees the question too (#7247).
+        assert "Question:\nq\n\nDocument to shorten:" in mock_llm.call.await_args.kwargs["messages"][1]["content"]
 
 
 class TestContextOverflowHelpers:
@@ -2223,6 +2304,20 @@ class TestContextOverflowHelpers:
     def test_is_context_overflow_error_generic(self):
         assert _is_context_overflow_error(Exception("input is too long to process"))
         assert _is_context_overflow_error(Exception("too many tokens in the request"))
+
+    def test_is_context_overflow_error_ollama(self):
+        # Ollama's /api/chat wording (#7260).
+        assert _is_context_overflow_error(
+            Exception(
+                'HTTP 400 from http://127.0.0.1:11434/api/chat: {"error":"the prompt is longer than the context '
+                'length currently available to the model; shorten the prompt"}'
+            )
+        )
+
+    def test_is_context_overflow_error_llama_cpp(self):
+        assert _is_context_overflow_error(
+            Exception("the request exceeds the available context size, try increasing it")
+        )
 
     def test_is_context_overflow_error_unrelated(self):
         assert not _is_context_overflow_error(Exception("connection timeout"))
@@ -3119,6 +3214,49 @@ class TestReflectShortIdAliases:
         assert result.tool_trace[1].output["memories"][0]["id"] == "mem-uuid-1"
 
 
+def test_cited_ids_max_items_stays_within_grammar_limits():
+    """A large retrieval must not push done's maxItems past what grammar engines accept (#7254).
+
+    oMLX and llama.cpp compile the schema into a grammar and refuse maxItems above 256;
+    the enum still lists every handle, so nothing citable is lost.
+    """
+    presenter = ToolResultPresenter()
+    for i in range(983):
+        presenter.alias(f"mem-{i}", "f")
+    presenter.alias("obs-1", "o")
+    done = {
+        "function": {
+            "name": "done",
+            "parameters": {
+                "type": "object",
+                "properties": {"memory_ids": {"type": "array"}, "observation_ids": {"type": "array"}},
+            },
+        }
+    }
+
+    properties = _with_cited_handles([done], presenter)[0]["function"]["parameters"]["properties"]
+
+    assert len(properties["memory_ids"]["items"]["enum"]) == 983
+    assert properties["memory_ids"]["maxItems"] == 256
+    assert properties["observation_ids"]["maxItems"] == 1
+
+
+def test_cited_ids_max_items_at_the_bound_is_unchanged():
+    presenter = ToolResultPresenter()
+    for i in range(256):
+        presenter.alias(f"mem-{i}", "f")
+    done = {
+        "function": {
+            "name": "done",
+            "parameters": {"type": "object", "properties": {"memory_ids": {"type": "array"}}},
+        }
+    }
+
+    field = _with_cited_handles([done], presenter)[0]["function"]["parameters"]["properties"]["memory_ids"]
+
+    assert field["maxItems"] == 256
+
+
 def _done(arguments: dict) -> LLMToolCallResult:
     return LLMToolCallResult(
         tool_calls=[LLMToolCall(id="2", name="done", arguments=arguments)], finish_reason="tool_calls"
@@ -3480,6 +3618,26 @@ class TestFreeTurnsSignalReady:
         assert [c.scope for c in result.llm_trace] == ["agent_1", "agent_2", "closing_done"]
 
     @pytest.mark.asyncio
+    async def test_the_closing_request_lets_a_chain_pass_over_an_unusable_done(self):
+        """A fallback chain asks its next member when this check refuses the closing reply (#7313)."""
+        llm = MagicMock()
+        llm.call_with_tools = AsyncMock(
+            side_effect=[
+                self._call("recall", "r", query="q"),
+                self._call("answer_ready", "ready"),
+                self._call("done", "d", answer="the answer", memory_ids=["mem-1"]),
+            ]
+        )
+
+        await self._reflect(llm, self._functions())
+
+        accept = llm.call_with_tools.await_args_list[-1].kwargs["accept_reply"]
+        assert accept(self._call("done", "d", answer="the answer"))
+        assert not accept(self._call("done", "d", _raw="not json"))
+        assert not accept(self._call("done", "d", answer_found=True))
+        assert not accept(LLMToolCallResult(content="prose only"))
+
+    @pytest.mark.asyncio
     async def test_retrieval_called_with_answer_ready_still_runs(self):
         recall = AsyncMock(return_value={"memories": [{"id": "mem-1", "content": "m"}]})
         llm = MagicMock()
@@ -3641,6 +3799,7 @@ async def test_done_with_malformed_id_fields_keeps_the_answer():
         reflect_id="r",
         directives_applied=[],
         presenter=ToolResultPresenter(),
+        query="q",
     )
 
     assert result.text == "The answer."

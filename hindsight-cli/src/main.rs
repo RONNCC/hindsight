@@ -560,6 +560,16 @@ enum MemoryCommands {
         memory_id: String,
     },
 
+    /// Get several memory units by ID in one request (up to 100); lists the IDs not found
+    GetMany {
+        /// Bank ID
+        bank_id: String,
+
+        /// Memory unit IDs
+        #[arg(required = true, num_args = 1..)]
+        ids: Vec<String>,
+    },
+
     /// Recall memories using semantic search
     Recall {
         /// Bank ID
@@ -792,6 +802,19 @@ enum DocumentCommands {
         /// Offset for pagination
         #[arg(short = 's', long, default_value = "0")]
         offset: i32,
+
+        /// Only documents carrying these tags (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+
+        /// Tag matching mode: any, all, any_strict, all_strict, exact (default: any_strict,
+        /// which leaves untagged documents out)
+        #[arg(long)]
+        tags_match: Option<String>,
+
+        /// Compound tag filter as JSON, same shape as recall's tag_groups (not combined with --tags)
+        #[arg(long)]
+        tag_groups: Option<String>,
     },
 
     /// Get a specific document by ID
@@ -1114,6 +1137,32 @@ enum MentalModelCommands {
     List {
         /// Bank ID
         bank_id: String,
+    },
+
+    /// Search mental models (hybrid full-text + vector), the ones behind pages included
+    Search {
+        /// Bank ID
+        bank_id: String,
+
+        /// Search query
+        query: String,
+
+        /// Maximum results to return (1-50)
+        #[arg(long)]
+        limit: Option<u64>,
+
+        /// Only mental models carrying these tags (comma-separated, e.g. user:alice,team)
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+
+        /// Tag matching mode: any, all, any_strict, all_strict, exact (default: any,
+        /// which also returns untagged mental models)
+        #[arg(long)]
+        tags_match: Option<String>,
+
+        /// Compound tag filter as JSON, same shape as recall's tag_groups
+        #[arg(long)]
+        tag_groups: Option<String>,
     },
 
     /// Get a specific mental model
@@ -2084,6 +2133,9 @@ fn run() -> Result<()> {
             MemoryCommands::Get { bank_id, memory_id } => {
                 commands::memory::get(&client, &bank_id, &memory_id, verbose, output_format)
             }
+            MemoryCommands::GetMany { bank_id, ids } => {
+                commands::memory::get_many(&client, &bank_id, &ids, output_format)
+            }
             MemoryCommands::Recall {
                 bank_id,
                 query,
@@ -2219,6 +2271,9 @@ fn run() -> Result<()> {
                 date,
                 limit,
                 offset,
+                tags,
+                tags_match,
+                tag_groups,
             } => commands::document::list(
                 &client,
                 &bank_id,
@@ -2226,6 +2281,7 @@ fn run() -> Result<()> {
                 date,
                 limit,
                 offset,
+                &commands::pages::tag_filter(tags, tags_match, tag_groups)?,
                 verbose,
                 output_format,
             ),
@@ -2333,6 +2389,22 @@ fn run() -> Result<()> {
             MentalModelCommands::List { bank_id } => {
                 commands::mental_model::list(&client, &bank_id, verbose, output_format)
             }
+            MentalModelCommands::Search {
+                bank_id,
+                query,
+                limit,
+                tags,
+                tags_match,
+                tag_groups,
+            } => commands::mental_model::search(
+                &client,
+                &bank_id,
+                &query,
+                limit,
+                &commands::pages::tag_filter(tags, tags_match, tag_groups)?,
+                verbose,
+                output_format,
+            ),
             MentalModelCommands::Get {
                 bank_id,
                 mental_model_id,

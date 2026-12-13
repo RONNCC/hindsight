@@ -1697,6 +1697,19 @@ def test_the_file_name_is_the_title_unless_it_was_made_up_from_the_id():
     for meaningless in ("1007129816.jpg", "IMG_4821.JPG", "video7020.mp4", "scan_003.pdf", "deadbeef01.png"):
         assert title("x", meaningless) is None, meaningless
     assert title("x", "face.png") == "face"  # a short word that happens to be hex is still a word
+    # A hex ID is a hash, even where it holds a run of letters ("eafa", "cafe") that reads like a word.
+    for hashed in (
+        "0002c6eafa154e8bb08ebafb715a8d46.jpg",
+        "9f1cafe0d2b74e31a8c5bd06e4f27a93.png",
+        "3f9a1c0b-e2d8-4f7a-a91e-5c2b7d0e6f14.png",
+        "3f9a1c0b-face-4f7a-a91e-5c2b7d0e6f14.png",  # a UUID group can read as a word
+    ):
+        assert title("x", hashed) is None, hashed
+    # Real words made of hex letters keep their titles.
+    assert title("x", "cafe_table.glb") == "cafe table"
+    assert title("x", "bed_frame_02.glb") == "bed frame 02"
+    assert title("x", "decade_facade.png") == "decade facade"
+    assert title("x", "face0001.png") == "face0001"  # a word and a frame number, not a hash
 
 
 def test_pdf_page_text_is_packed_by_whole_lines():
@@ -3051,6 +3064,8 @@ def test_a_pdf_that_renders_forever_fails_in_time_and_the_next_renders(monkeypat
     with pytest.raises(media.MediaError, match="took over 1s"):
         media._in_pdf_worker(time.sleep, 30)
     assert time.monotonic() - started < 20
+    # The next file gets a fresh worker, whose start-up alone can pass 1s on a busy runner (#7298).
+    monkeypatch.undo()
     assert [d.page for d in media.split_pdf(_pdf((255, 0, 0)), page_pixels=128, max_pages=10)] == [1]
 
 
@@ -3311,3 +3326,22 @@ def test_audio_whose_tag_is_not_utf8_is_probed_and_split():
 
     assert media.probe(wav).duration == pytest.approx(1.0)
     assert len(list(media.split_media(wav, "audio", window_seconds=30, overlap_seconds=5, max_seconds=60))) == 1
+
+
+async def test_a_bank_missing_its_vector_index_gets_it_back_on_first_use(api_client, kb, memory):
+    """`hindsight-admin repair-knowledge-bank` drops vector indexes of another backend over stored passages
+    (#7264); the next process to use knowledge banks builds the bank's index back."""
+    from hindsight_api.engine.db_utils import acquire_with_retry
+    from hindsight_api.knowledge.store import _bank_index
+
+    await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "m", "text": _LONG_TEXT}]})
+    store = get_knowledge_service(memory).store
+    name = _bank_index("kb_passages", kb)
+    async with acquire_with_retry(await store._pool()) as conn:
+        await conn.execute(f'DROP INDEX "{name}"')
+    dimension = store._ready.pop("public")  # what a new process starts from
+
+    await store.ensure_ready(dimension)
+
+    async with acquire_with_retry(await store._pool()) as conn:
+        assert await conn.fetchval("SELECT 1 FROM pg_indexes WHERE indexname = $1", name) == 1
