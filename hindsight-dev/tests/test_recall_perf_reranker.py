@@ -1,6 +1,7 @@
 """The in-process recall benchmark must follow the engine's rerank contract."""
 
 import asyncio
+from datetime import datetime, timezone
 
 from hindsight_api.engine.search.reranking import RerankResult
 from hindsight_api.engine.search.types import MergedCandidate, RetrievalResult
@@ -25,6 +26,23 @@ def test_rrf_benchmark_returns_scores_with_serving_provider() -> None:
 
 def test_rrf_benchmark_empty_results_keep_provider() -> None:
     result = asyncio.run(_RRFReranker().rerank("query", []))
+    assert isinstance(result, RerankResult)
+    assert result.results == []
+    assert result.provider_name == "rrf"
+
+
+def test_rrf_benchmark_accepts_engine_rerank_kwargs() -> None:
+    # memory_engine passes now/prune/dedup/embeddings; pre-fix this raised TypeError on `now`.
+    result = asyncio.run(
+        _RRFReranker().rerank(
+            "query",
+            [],
+            now=datetime(2026, 12, 9, tzinfo=timezone.utc),
+            prune=False,
+            dedup=False,
+            embeddings=None,
+        )
+    )
     assert isinstance(result, RerankResult)
     assert result.results == []
     assert result.provider_name == "rrf"
